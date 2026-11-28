@@ -112,13 +112,41 @@ function meanTemp(rows: Reading[], from: number, to: number) {
   return count ? sum / count : null;
 }
 
+// The dashboard wind card's amber readings, which the watch must match (owner, 28 Nov): the "10Min Med" speed and
+// the amber arrow. A port of getMedianSpeed, getMeanDir and snapDir in client/src/components/cards/wind-card.tsx;
+// change both together. The window is the 10 minutes ending at the newest reading (not at the clock), both ends
+// included. The speed is the median rounded the way the card prints it (one decimal); the direction is the
+// circular mean of wind_dir snapped to the 16 compass points. Samples are summed oldest first, like the card,
+// so the mean rounds the same.
+export function amberWind(rows: Reading[]) {
+  const samples: { at: number; speed: number | null; dir: number | null }[] = [];
+  for (const sample of rows) {
+    const at = epoch(sample.ts);
+    if (at != null) samples.push({ at, speed: number(sample.wind_speed_kmh), dir: number(sample.wind_dir) });
+  }
+  samples.sort((a, b) => a.at - b.at);
+  const from = (samples.at(-1)?.at ?? 0) - 10 * minute;
+  const speeds: number[] = [];
+  let sin = 0, cos = 0, dirs = 0;
+  for (const { at, speed, dir } of samples) {
+    if (at < from) continue;
+    if (speed != null) speeds.push(speed);
+    if (dir != null) {
+      const rad = dir * Math.PI / 180;
+      sin += Math.sin(rad); cos += Math.cos(rad); dirs++;
+    }
+  }
+  const mean = Math.atan2(sin, cos) * 180 / Math.PI;
+  return {
+    kmh: speeds.length ? Number(median(speeds).toFixed(1)) : null,
+    dir: dirs ? Math.round((((mean % 360) + 360) % 360) / 22.5) * 22.5 % 360 : null,
+  };
+}
+
 function weatherGroup(rows: Reading[], yesterdayRows: Reading[], now: number, asOf: number) {
   const row = rows[0] ?? {}, ts = epoch(row.ts);
-  const speeds: number[] = [];
-  for (const sample of rows) {
-    const speed = number(sample.wind_speed_kmh), at = epoch(sample.ts);
-    if (speed != null && at != null && at <= now && now - at <= 10 * minute) speeds.push(speed);
-  }
+  // Blank once the station has been silent for over 10 minutes (the dashboard keeps its last numbers).
+  const wind = ts != null && now - ts <= 10 * minute ? amberWind(rows) : null;
   const today = meanTemp(rows, asOf - yesterdayWindow, asOf);
   const before = meanTemp(yesterdayRows, asOf - day, asOf - day + yesterdayWindow);
   return {
@@ -127,8 +155,7 @@ function weatherGroup(rows: Reading[], yesterdayRows: Reading[], now: number, as
     tempC: number(row.temp_c), feelsLikeC: number(row.feels_like_c), humidity: number(row.humidity),
     uv: number(row.uv_index),
     vsYesterdayC: today == null || before == null ? null : Math.round((today - before) * 10) / 10,
-    windKmh: speeds.length ? median(speeds) : null,
-    windDir: ts != null && now - ts <= 10 * minute ? number(row.wind_dir_avg10m) : null,
+    windKmh: wind?.kmh ?? null, windDir: wind?.dir ?? null,
     rainMmH: number(row.rain_hourly_mm), ts,
   };
 }
@@ -145,7 +172,7 @@ async function buildSnapshot(pool: pg.Pool, collector: WatchCollector) {
   const asOf = new Date(), liveAir = collector.getLatestAir();
   const [weather, yesterday, storedAir, locked] = await Promise.all([
     pool.query(`SELECT ts, temp_c, humidity, feels_like_c, dew_point_c, rain_hourly_mm, solar_radiation,
-      uv_index, wind_speed_kmh, wind_dir_avg10m, temp_indoor_c, temp_ch8_c FROM weather_readings
+      uv_index, wind_speed_kmh, wind_dir, temp_indoor_c, temp_ch8_c FROM weather_readings
       WHERE ts <= $1 AND ts >= (SELECT MAX(ts) FROM weather_readings WHERE ts <= $1) - INTERVAL '10 minutes'
       ORDER BY ts DESC`, [asOf]),
     pool.query("SELECT ts, temp_c FROM weather_readings WHERE ts >= $1 AND ts <= $2",

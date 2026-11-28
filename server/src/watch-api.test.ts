@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createWatchGate, watchSky, watchSun, airLevel } from "./watch-api.js";
+import { createWatchGate, watchSky, watchSun, airLevel, amberWind } from "./watch-api.js";
 import { createRouter } from "./routes.js";
 import { Collector } from "./collector.js";
 import { signToken } from "./auth.js";
@@ -494,9 +494,11 @@ describe("watch readings", () => {
       vsYesterdayC: null, windKmh: null, windDir: null, rainMmH: null, ts: null });
     expect(partial.air).toMatchObject({ ts: airTs, co2: 1020, co2Level: "moderate", pm25Level: null });
     expect(partial.power).toEqual({ source: null, amps: null, limit: null, ts: null });
-    h.weather.push({ ts: new Date(weatherTs), wind_speed_kmh: 10, wind_dir_avg10m: 0, rain_hourly_mm: 0 },
-      ...[2, 20, 4, NaN, null, Infinity].map(speed => ({ ts: new Date(now - 80_000), wind_speed_kmh: speed })),
-      { ts: new Date(now - 660_000), wind_speed_kmh: 999 });
+    // The wind window hangs off the newest reading (the dashboard's amber rule), not off the clock; the station's
+    // own 10-minute average is not read.
+    h.weather.push({ ts: new Date(weatherTs), wind_speed_kmh: 10, wind_dir: 350, wind_dir_avg10m: 90, rain_hourly_mm: 0 },
+      ...[2, 20, 4, NaN, null, Infinity].map(speed => ({ ts: new Date(now - 80_000), wind_speed_kmh: speed, wind_dir: speed === 2 ? 30 : null })),
+      { ts: new Date(weatherTs - 600_001), wind_speed_kmh: 999, wind_dir: 180 });
     const shadowTs = now - 180_000;
     h.devices.push(...[guest, "Cy3aihFAAAE", mom, "CA5IMhFAAAE"].map(id => device(id, shadowTs)));
     h.purifiers.push(purifier(miot), purifier(miio));
@@ -508,6 +510,9 @@ describe("watch readings", () => {
     const text = await r.text(), data = JSON.parse(text);
     expect(Buffer.byteLength(text)).toBeLessThan(3000);
     expect(data.weather).toMatchObject({ ts: weatherTs, windKmh: 7, rainMmH: 0, windDir: 0 });
+    const weatherSql = h.query.mock.calls.map(([sql]) => sql).find(sql => sql.includes("wind_speed_kmh"));
+    expect(weatherSql).toMatch(/\bwind_dir\b/);
+    expect(weatherSql).toContain("- INTERVAL '10 minutes'");
     expect(data.air).toMatchObject({ ts: airTs + 1000, co2: null, tvocLevel: "good" });
     expect(airLevel("tvoc", 3)).toBe("good"); // excellent and good both read good
     expect(data.power).toEqual({ source: null, amps: null, limit: null, ts: null });
@@ -520,7 +525,7 @@ describe("watch readings", () => {
     Object.assign(h.devices[0], { capabilities: { modes: [], fanSpeeds: [] }, power: false, powerKnown: false, powerReportedAt: null,
       mode: 0, targetTemp: 24, currentTemp: 0, targetTempKnown: false, currentTempKnown: false, fanSpeed: 0 });
     Object.assign(h.devices[1], { targetTemp: 24, targetTempKnown: true });
-    h.weather.splice(0, h.weather.length, { ts: new Date(now - 660_000), wind_speed_kmh: 20, wind_dir_avg10m: 180 });
+    h.weather.splice(0, h.weather.length, { ts: new Date(now - 660_000), wind_speed_kmh: 20, wind_dir: 180, wind_dir_avg10m: 180 });
     const stale = await (await h.request("/api/watch")).json();
     expect(stale.acs[3]).toMatchObject({ mode: null, setC: null, roomC: null, fan: null, on: null });
     expect(stale.acs.find((a: { id: string }) => a.id === "Cy3aihFAAAE")).toMatchObject({ setC: 24 }); // a real 24 is not "missing"
@@ -530,6 +535,60 @@ describe("watch readings", () => {
     expect(h.tcl.getDevicesNoOlderThan).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
     expect(reconcile).not.toHaveBeenCalled();
+  });
+
+  // Owner, 28 Nov: the watch's wind must match the dashboard wind card's amber readings (the "10Min Med" speed and
+  // the amber arrow). Expected values come from the card's own code run over the same rows.
+  it("matches the dashboard's amber wind readings on the station's own rows where the watch differed", () => {
+    const rows = (start: string, samples: number[][]) => samples.map(([speed, dir], i) => (
+      { ts: new Date(Date.parse(start) + i * 60_000), wind_speed_kmh: speed, wind_dir: dir })).reverse(); // newest first, as the SQL returns
+    // 28 Nov 9:36 AM Baghdad: the watch's clock-anchored window dropped the oldest sample and said 1.45 km/h, 288.
+    expect(amberWind(rows("2026-11-28T06:26:00Z", [[4, 284], [0, 284], [2.9, 284], [4.7, 284], [2.9, 284], [4, 288],
+      [2.9, 288], [0, 288], [0, 288], [0, 288], [0, 288]]))).toEqual({ kmh: 2.9, dir: 292.5 });
+    // 7:40 AM: the station's 10-minute average still said 282 while the amber arrow stood at 45.
+    expect(amberWind(rows("2026-11-28T04:30:00Z", [[0.4, 282], [2.9, 282], [0.4, 282], [0, 282], [0, 282], [0.4, 114],
+      [1.1, 114], [0, 77], [1.8, 77], [0.7, 77], [0, 77]]))).toEqual({ kmh: 0.4, dir: 45 });
+    // 4:23 PM: 35 on the watch, 45 on the dashboard.
+    expect(amberWind(rows("2026-11-28T13:13:00Z", [[1.1, 348], [0.4, 73], [0, 73], [0, 73], [1.1, 37], [0, 37], [0, 37],
+      [0, 37], [0, 37], [1.4, 35], [0, 35]]))).toEqual({ kmh: 0, dir: 45 });
+  });
+  it("takes the 10 minutes ending at the newest reading, prints the median like the card and snaps the mean to 22.5", () => {
+    const at = Date.parse("2026-11-28T10:00:00Z");
+    const row = (ago: number, speed: unknown, dir: unknown) => ({ ts: new Date(at - ago), wind_speed_kmh: speed, wind_dir: dir });
+    // Both window ends count; 1 ms older does not. Rows may arrive in any order.
+    expect(amberWind([row(600_001, 99, 180), row(600_000, 8, 20), row(0, 2, 340), row(300_000, 6, 0)])).toEqual({ kmh: 6, dir: 0 });
+    // An even count averages the middle pair, then rounds as the card's toFixed(1) does: 0.15 prints 0.1, not 0.2.
+    expect(amberWind([row(0, 0.3, null), row(60_000, 0, null)])).toEqual({ kmh: 0.1, dir: null });
+    expect(amberWind([row(0, 1.1, 10), row(60_000, 1.4, 10)]).kmh).toBe(1.3); // 1.25
+    // The mean is circular (350 and 10 meet at north, not at 180) and lands on one of the 16 compass points.
+    expect(amberWind([row(0, null, 350), row(60_000, null, 10)])).toEqual({ kmh: null, dir: 0 });
+    expect(amberWind([row(0, 5, 330), row(60_000, 5, 340)]).dir).toBe(337.5);
+    expect(amberWind([row(0, 5, 355)]).dir).toBe(0); // 360 wraps to 0
+    expect(amberWind([row(0, 5, 34)]).dir).toBe(45);
+    expect(amberWind([row(0, 5, 33)]).dir).toBe(22.5);
+    // Speed and direction each use their own finite samples of the window; none is null, never 0.
+    expect(amberWind([row(0, NaN, Infinity), row(60_000, null, undefined), row(120_000, "3", "90")])).toEqual({ kmh: null, dir: null });
+    expect(amberWind([row(0, 4, null), row(60_000, null, 200)])).toEqual({ kmh: 4, dir: 202.5 });
+    expect(amberWind([{ wind_speed_kmh: 4, wind_dir: 90 }])).toEqual({ kmh: null, dir: null }); // no reading time
+    expect(amberWind([])).toEqual({ kmh: null, dir: null });
+  });
+  it("serves the amber wind while the station is fresh and blanks it once the newest reading is over 10 minutes old", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const at = Date.parse("2026-11-28T06:36:00Z");
+    const h = await harness();
+    h.weather.push(...[[0, 288], [0, 288], [0, 288], [0, 288], [2.9, 288], [4, 288], [2.9, 284], [4.7, 284], [2.9, 284],
+      [0, 284], [4, 284]].map(([speed, dir], i) => (
+      { ts: new Date(at - i * 60_000), wind_speed_kmh: speed, wind_dir: dir, wind_dir_avg10m: 288 })));
+    const wind = async (now: number) => {
+      vi.setSystemTime(now);
+      const { weather } = await (await h.request("/api/watch")).json();
+      return [weather.windKmh, weather.windDir, weather.ts];
+    };
+    // The same numbers for the whole life of a reading: 30 s on (the old rule gave 1.45 and 288) and 10 minutes on.
+    expect(await wind(at)).toEqual([2.9, 292.5, at]);
+    expect(await wind(at + 30_000)).toEqual([2.9, 292.5, at]);
+    expect(await wind(at + 600_000)).toEqual([2.9, 292.5, at]);
+    expect(await wind(at + 600_001)).toEqual([null, null, at]);
   });
 
   it("shows a fresh room-sensor reading for the rooms that have one, else the AC's own sensor", async () => {

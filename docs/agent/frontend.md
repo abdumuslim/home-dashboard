@@ -130,7 +130,8 @@ All metric cards follow a consistent design language established in the Temperat
 
 - Speed + 10Min Med as hero values (`text-3xl`).
 - Dual-arrow compass (72px): cyan filled arrow = current direction, amber outline arrow = 10-min mean direction, snapped to 16 compass points (22.5°), direction label (cyan) inside.
-- Gust + Max in the secondary row. Trailing 10-min window for both speed median and direction mean.
+- Gust + Max in the secondary row. Trailing 10-min window for both speed median and direction mean. The window ends at the newest reading in the history (not at the clock) and includes both ends.
+- **The watch shows the same amber pair** (owner, 2026-11-28). `amberWind` in `server/src/watch-api.ts` is a port of this card's `getMedianSpeed`, `getMeanDir` and `snapDir` (the two packages cannot share a module: the Dockerfile builds them apart), down to the one-decimal `toFixed` and the oldest-first summing. Change the card and the port together, and keep the pinned vectors in `watch-api.test.ts` (real station rows) passing.
 - 30-min median-bucketed chart with monotone interpolation.
 
 ### Solar card specifics
