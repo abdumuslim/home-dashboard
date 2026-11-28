@@ -730,3 +730,142 @@ describe("watch readings", () => {
     expect(watchSky(sample(ts, 1), [sample(ts - 420001, 0), sample(ts + 1, 0)], ts)).toBe("sunny");
   });
 });
+
+// The always-on watch face reads the weather every 10 to 16 minutes all day (owner, 28 Nov). On GET /api/watch that
+// kept the purifier and AC clouds refreshed for hours a day, so the face has its own read: the snapshot's weather
+// group and nothing else.
+describe("weather-only watch read", () => {
+  const weatherOnly = "/api/watch/weather";
+  const nullGroup = { sky: null, isDay: null, tempC: null, feelsLikeC: null, humidity: null, uv: null,
+    vsYesterdayC: null, windKmh: null, windDir: null, rainMmH: null, ts: null };
+
+  it("returns the snapshot's weather group under the same envelope: equal values, timestamps and nulls", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const at = Date.parse("2026-11-28T06:36:00Z"), day = 86_400_000;
+    vi.setSystemTime(at);
+    const h = await harness();
+    const read = async (path: string, now: number) => {
+      vi.setSystemTime(now);
+      const r = await h.request(path);
+      return { status: r.status, body: await r.json() };
+    };
+    // Both routes read at the same instant: the weather-only body is the snapshot's v, ts and weather, key for key.
+    const same = async (now: number) => {
+      const full = await read("/api/watch", now), only = await read(weatherOnly, now);
+      expect([full.status, only.status]).toEqual([200, 200]);
+      expect(Object.keys(only.body)).toEqual(["v", "ts", "weather"]);
+      expect(Object.keys(only.body.weather)).toEqual(Object.keys(full.body.weather));
+      expect(only.body).toEqual({ v: full.body.v, ts: full.body.ts, weather: full.body.weather });
+      return only.body;
+    };
+    // No station row at all (the air reading only makes the snapshot a 200): every weather field null, ts too.
+    h.air.push({ ts: new Date(at - 90_000), co2: 640 });
+    expect(await same(at)).toEqual({ v: 1, ts: at, weather: nullGroup });
+    h.weather.push(...[[0, 288], [0, 288], [0, 288], [0, 288], [2.9, 288], [4, 288], [2.9, 284], [4.7, 284], [2.9, 284],
+      [0, 284], [4, 284]].map(([speed, dir], i) => ({ ts: new Date(at - i * 60_000), temp_c: 19 - i / 10, humidity: 54,
+      feels_like_c: 17.1, dew_point_c: 9, uv_index: 3, rain_hourly_mm: 0, solar_radiation: 420, wind_speed_kmh: speed, wind_dir: dir })),
+      { ts: new Date(at - day + 60_000), temp_c: 16.2 }, { ts: new Date(at - day + 240_000), temp_c: 16.4 });
+    const fresh = await same(at + 30_000);
+    expect(fresh.ts).toBe(at + 30_000);
+    expect(fresh.weather).toMatchObject({ isDay: true, tempC: 19, feelsLikeC: 17.1, humidity: 54, uv: 3, windKmh: 2.9,
+      windDir: 292.5, rainMmH: 0, ts: at });
+    expect(typeof fresh.weather.sky).toBe("string");
+    expect(typeof fresh.weather.vsYesterdayC).toBe("number");
+    // The station silent for over 10 minutes: the wind blanks on both, the reading keeps its own time.
+    const stale = await same(at + 600_001);
+    expect(stale.weather).toMatchObject({ windKmh: null, windDir: null, tempC: 19, ts: at });
+    // One calculation behind both: the weather-only read issues the snapshot's two weather queries and nothing else,
+    // and never reads the device, meter or air state.
+    const weatherQueries = () => h.query.mock.calls.filter(([sql]) => sql.includes("FROM weather_readings"));
+    h.query.mockClear();
+    await read("/api/watch", at);
+    const snapshotQueries = weatherQueries();
+    expect(snapshotQueries).toHaveLength(2);
+    h.query.mockClear();
+    const state = vi.spyOn(h.collector, "getWatchDeviceState"), air = vi.spyOn(h.collector, "getLatestAir");
+    const locks = vi.spyOn(h.collector, "getAcManualOffLockedIds");
+    await read(weatherOnly, at);
+    expect(h.query.mock.calls).toEqual(snapshotQueries);
+    expect(state).not.toHaveBeenCalled();
+    expect(air).not.toHaveBeenCalled();
+    expect(locks).not.toHaveBeenCalled();
+  });
+
+  it("answers with the empty group where the snapshot has no state at all, and with an error when the read fails", async () => {
+    const h = await harness();
+    expect((await h.request("/api/watch")).status).toBe(503);
+    const cold = await h.request(weatherOnly);
+    expect(cold.status).toBe(200);
+    expect((await cold.json()).weather).toEqual(nullGroup);
+    // A failed read is an error, never an empty group: the face keeps its last reading until that turns stale.
+    h.query.mockRejectedValueOnce(new Error("database down"));
+    const failed = await h.request(weatherOnly);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "Watch API unavailable" });
+  });
+
+  it("sits behind the watch key and the watch router's rules", async () => {
+    const h = await harness();
+    const refused = async (r: Response, what: string) => {
+      expect(r.status, what).toBe(401);
+      expect(r.headers.get("content-type")).toContain("application/json");
+      expect(r.headers.get("cache-control")).toBe("no-store");
+      expect(r.headers.has("set-cookie")).toBe(false);
+    };
+    for (const headers of [{}, cookie(), cookie(true), hermes, bearer("invalid")]) {
+      const r = await h.request(weatherOnly, "GET", headers);
+      await refused(r, "without the watch key");
+      expect(await r.json()).toEqual({ error: "Unauthorized" });
+    }
+    for (const [method, path] of [["HEAD", weatherOnly], ["POST", weatherOnly], ["PUT", weatherOnly],
+      ["DELETE", weatherOnly], ["OPTIONS", weatherOnly], ["GET", weatherOnly + "/"], ["GET", weatherOnly + "/now"],
+      ["GET", "/api/watch/Weather"], ["GET", "/API/watch/weather"], ["GET", "/api/watch//weather"]]) {
+      for (const extra of [{}, cookie(), cookie(true)]) {
+        await refused(await h.request(path, method, { ...watch, ...extra, "X-HTTP-Method-Override": "GET" }), method + " " + path);
+      }
+    }
+    expect(h.query).not.toHaveBeenCalled();
+    expect(h.downstream).not.toHaveBeenCalled();
+    // The key beside a full-access cookie is still only the watch: the read answers, no session is issued.
+    const ok = await h.request(weatherOnly + "?x=1", "GET", { ...watch, ...cookie() });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(ok.headers.has("set-cookie")).toBe(false);
+    expect(h.downstream).not.toHaveBeenCalled();
+    for (const cfg of [{ ...config, watchApiToken: "" }, { ...config, watchApiToken: secret() },
+      { ...config, watchApiToken: config.hermesApiToken }]) {
+      const other = await harness(cfg);
+      await refused(await other.request(weatherOnly), "disabled, rotated or colliding key");
+      await refused(await other.request(weatherOnly, "GET", hermes), "the Hermes key");
+    }
+  });
+
+  it("never arms or extends the two-minute appliance freshness window, however often it is read", async () => {
+    const h = await harness();
+    // Fake the collector's timers only; undici and the local HTTP server stay live.
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const note = vi.spyOn(h.collector, "noteWatchRequest");
+    h.purifiers.push(purifier(miot));
+    h.devices.push(device(mom, Date.now()));
+    // Three minutes of weather-only reads, one every 10 s: no appliance cloud is asked.
+    for (let i = 0; i < 18; i++) {
+      expect((await h.request(weatherOnly)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(note).not.toHaveBeenCalled();
+    expect(h.xiaomi.fetchDevicesLive).not.toHaveBeenCalled();
+    expect(h.tcl.getDevicesNoOlderThan).not.toHaveBeenCalled();
+    expect(h.tcl.fetchDevicesLive).not.toHaveBeenCalled();
+    // The home app's snapshot read arms the window; weather-only reads inside it do not renew it: the refreshes
+    // stop two minutes after the snapshot read (7 of them, 15 s apart), not after the last weather read.
+    expect((await h.request("/api/watch")).status).toBe(200);
+    expect(note).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 16; i++) {
+      expect((await h.request(weatherOnly)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(15_000);
+    }
+    expect(note).toHaveBeenCalledTimes(1);
+    expect(h.xiaomi.fetchDevicesLive).toHaveBeenCalledTimes(7);
+    expect(h.tcl.getDevicesNoOlderThan).toHaveBeenCalledTimes(7);
+  });
+});

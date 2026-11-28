@@ -168,15 +168,33 @@ function powerGroup(reading: ReturnType<WatchCollector["getWatchDeviceState"]>["
     amps: reading.amps == null ? null : Math.round(reading.amps * 10) / 10, limit: reading.limit, ts: reading.ts };
 }
 
-async function buildSnapshot(pool: pg.Pool, collector: WatchCollector) {
-  const asOf = new Date(), liveAir = collector.getLatestAir();
-  const [weather, yesterday, storedAir, locked] = await Promise.all([
+// The station rows behind the weather group: the 10 minutes ending at the newest reading, and the 5 minutes
+// starting 24 hours before the cutoff. The snapshot and the weather-only read both go through here.
+function weatherRows(pool: pg.Pool, asOf: Date) {
+  return Promise.all([
     pool.query(`SELECT ts, temp_c, humidity, feels_like_c, dew_point_c, rain_hourly_mm, solar_radiation,
       uv_index, wind_speed_kmh, wind_dir, temp_indoor_c, temp_ch8_c FROM weather_readings
       WHERE ts <= $1 AND ts >= (SELECT MAX(ts) FROM weather_readings WHERE ts <= $1) - INTERVAL '10 minutes'
       ORDER BY ts DESC`, [asOf]),
     pool.query("SELECT ts, temp_c FROM weather_readings WHERE ts >= $1 AND ts <= $2",
       [new Date(asOf.getTime() - day), new Date(asOf.getTime() - day + yesterdayWindow)]),
+  ]);
+}
+
+// The snapshot's envelope and weather group alone, for the always-on watch face (owner, 28 Nov): the same rows
+// through the same weatherGroup, so the values, timestamps and nulls are the snapshot's. It touches no device,
+// meter or air state, and with no station reading the group is all null (a 200, never the snapshot's cold 503).
+async function buildWeather(pool: pg.Pool) {
+  const asOf = new Date();
+  const [weather, yesterday] = await weatherRows(pool, asOf);
+  const now = Date.now();
+  return { v: 1, ts: now, weather: weatherGroup(weather.rows, yesterday.rows, now, asOf.getTime()) };
+}
+
+async function buildSnapshot(pool: pg.Pool, collector: WatchCollector) {
+  const asOf = new Date(), liveAir = collector.getLatestAir();
+  const [[weather, yesterday], storedAir, locked] = await Promise.all([
+    weatherRows(pool, asOf),
     liveAir ? null : pool.query("SELECT ts, co2, pm25, tvoc FROM air_readings WHERE ts <= $1 ORDER BY ts DESC LIMIT 1", [asOf]),
     collector.getAcManualOffLockedIds(),
   ]);
@@ -256,6 +274,11 @@ export function createWatchGate(config: Config, pool: pg.Pool, collector: WatchC
     const snapshot = await buildSnapshot(pool, collector);
     if (!snapshot) { res.status(503).json({ error: "No readings available" }); return; }
     res.json(snapshot);
+  });
+  // No noteWatchRequest here, on purpose: the watch face reads this all day, and renewing the collector's demand
+  // on each read would keep the purifier and AC clouds refreshed for hours with nobody looking at them.
+  router.get("/api/watch/weather", async (_req, res) => {
+    res.json(await buildWeather(pool));
   });
   router.post("/api/watch/ac/:id/power", json, (req, res) => {
     const on = req.body?.on;
