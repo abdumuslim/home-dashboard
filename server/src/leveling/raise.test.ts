@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
+  closedRampOverlapAmps,
   envelopeTotalAmps,
   FLICKER_PATIENCE_MS,
+  heatStartOwedAmps,
   invariantCorrections,
   planRaise,
   rampDebitAmps,
@@ -12,6 +14,7 @@ import {
   type RaiseInput,
 } from "./raise.js";
 import { SHED_NEED_GAP_C } from "./reduce.js";
+import { heatStartPricing } from "./pipeline.js";
 import { PENDING_CUT_MS } from "./sensing.js";
 import { initialPacingState, noteAttempt, noteFailure, probeRearmed } from "./pacing.js";
 import { updateCost } from "./costs.js";
@@ -2442,5 +2445,311 @@ describe("funded spend (2026-08-31)", () => {
     expect(p.commands.some((c) => c.kind === "power_on")).toBe(false);
     expect(p.decisions.find((d) => d.deviceId === "b")?.blockedBy).toBe("floor recovery");
     expect(p.reservedAmps).toBe(0);
+  });
+});
+
+// Generator HEAT prices (2026-11-30, owner: heat prices only). Every AC on the
+// generator runs in heat in winter, and the planner priced heat steps with the
+// cool book: a 1.5 A step that measured about +6.6 A on the whole-house meter.
+// Admission, the jump debit and the envelope now read one heat figure.
+describe("generator heat prices in the planner (27 and 28 Nov)", () => {
+  const HEAT = 4;
+  const COOL = 1;
+  const heatCfg: LevelingConfigV2 = {
+    ...cfg,
+    genLimitAmps: 16,
+    genAmpModels: {
+      najat: { baseAmps: 2.3, stepAmps: 1.5 },
+      abdullah: { baseAmps: 2.3, stepAmps: 1.5 },
+    },
+  };
+  const heatRaise = (acs: AcView[], overrides: Partial<RaiseInput> = {}) =>
+    raise(acs, { config: heatCfg, limitAmps: 16, ...overrides });
+
+  it("27 Nov: Najat's unlearned heat L2 to L3 is priced 6.6 A and refused where the meter lacks room", () => {
+    // Resting ceiling 16 − 0.1 − 0.2 = 15.7 A, meter 11.0 A: 4.7 A of room,
+    // plenty for the 1.5 A cool step and not for a heat step.
+    const najat = (acMode: number) => ac("najat", { currentLevel: 2, needDelta: 4, acMode });
+    const heat = heatRaise([najat(HEAT)], { smoothedAmps: 11, headroomAmps: 4.7 });
+    expect(heat.commands).toEqual([]);
+    const refused = heat.decisions.find((d) => d.deviceId === "najat");
+    expect(refused?.blockedBy).toBe("no headroom");
+    expect(refused?.detail).toContain("needs 6.6A (seed)");
+    // The same room in cool mode is admitted at the 1.5 A step, exactly as before.
+    const cool = heatRaise([najat(COOL)], { smoothedAmps: 11, headroomAmps: 4.7 });
+    expect(cool.commands).toEqual([{ deviceId: "najat", kind: "set_level", level: 3 }]);
+    expect(cool.decisions.find((d) => d.deviceId === "najat")?.detail).toBe("1.5A seed");
+    // With the room the heat step really needs, it ships at that price.
+    const roomy = heatRaise([najat(HEAT)], { smoothedAmps: 8.5, headroomAmps: 7.2 });
+    expect(roomy.commands).toEqual([{ deviceId: "najat", kind: "set_level", level: 3 }]);
+    expect(roomy.decisions.find((d) => d.deviceId === "najat")?.detail).toBe("6.6A seed");
+  });
+
+  it("27 Nov: the L1 to L2 step that came first is a heat step too (at least 2.8 A)", () => {
+    const najat = ac("najat", { currentLevel: 1, needDelta: 4, acMode: HEAT });
+    const p = heatRaise([najat], { smoothedAmps: 13, headroomAmps: 2.7 });
+    expect(p.commands).toEqual([]);
+    expect(p.decisions.find((d) => d.deviceId === "najat")?.detail).toContain("needs 3.0A (seed)");
+  });
+
+  it("28 Nov: Abdullah's heat L2 to L3 is refused by the envelope (11.9 A heat cap, not 5.3 A)", () => {
+    const rooms = (acMode: number) => [
+      ac("abdullah", { currentLevel: 2, needDelta: 5, acMode }),
+      ac("najat", { currentLevel: 1, needDelta: 1, acMode }),
+    ];
+    // Plenty of meter room; the end-state is what refuses it.
+    const heat = heatRaise(rooms(HEAT), { smoothedAmps: 7, headroomAmps: 8.7, nonAcAmps: 3.5 });
+    expect(heat.commands.filter((c) => c.deviceId === "abdullah")).toEqual([]);
+    const refused = heat.decisions.find((d) => d.deviceId === "abdullah");
+    expect(refused?.blockedBy).toBe("physics envelope");
+    // 11.9 (Abdullah at heat L3) + 2.3 (Najat at L1) + 3.5 house.
+    expect(refused?.detail).toContain("worst case 17.7A");
+    // In cool the same end-state is 5.3 + 2.3 + 3.5 = 11.1 A and it ships at 1.5 A.
+    const cool = heatRaise(rooms(COOL), { smoothedAmps: 7, headroomAmps: 8.7, nonAcAmps: 3.5 });
+    expect(cool.commands).toEqual([{ deviceId: "abdullah", kind: "set_level", level: 3 }]);
+  });
+
+  it("envelopeTotalAmps: a 2.3/1.5 A heat room at L3 is 11.9 A in the end-state", () => {
+    expect(envelopeTotalAmps([{ deviceId: "najat", level: 3, maxLevel: 3, acMode: HEAT }], heatCfg, "gen", {}, T))
+      .toBeCloseTo(11.9, 9);
+    expect(envelopeTotalAmps([{ deviceId: "najat", level: 3, maxLevel: 3, acMode: COOL }], heatCfg, "gen", {}, T))
+      .toBeCloseTo(5.3, 9);
+    expect(envelopeTotalAmps([{ deviceId: "najat", level: 3, maxLevel: 3, acMode: HEAT }], heatCfg, "grid", {}, T))
+      .toBe(envelopeTotalAmps([{ deviceId: "najat", level: 3, maxLevel: 3 }], heatCfg, "grid"));
+  });
+
+  it("a heat restore is priced at its heat turn-on (twice the modeled cap) and refused where cool fits", () => {
+    const rooms = (acMode: number) => [
+      ac("abdullah", { currentLevel: 1, needDelta: 1, acMode }),
+      ac("najat", { on: false, shed: true, needDelta: 4, acMode }),
+    ];
+    // Restore ceiling 15.9 A: 12 + 2.3 fits, 12 + 4.6 does not.
+    const heat = heatRaise(rooms(HEAT), { smoothedAmps: 12, headroomAmps: 3.7 });
+    expect(heat.commands.filter((c) => c.kind === "power_on")).toEqual([]);
+    expect(heat.decisions.find((d) => d.deviceId === "najat")?.detail).toContain("floors 16.6A vs 15.9A");
+    const cool = heatRaise(rooms(COOL), { smoothedAmps: 12, headroomAmps: 3.7 });
+    expect(cool.commands).toContainEqual({ deviceId: "najat", kind: "power_on", level: 1, reason: "restore", fan: 1 });
+  });
+
+  it("the at-floors credit for a heat peer is its MODEL cut, never its learned heat figure", () => {
+    // Abdullah at heat L3 with expensive learned heat steps (8 A and 3.4 A).
+    // Pulled to his L1 floor that credits the model's 3.0 A, so Najat's 4.6 A
+    // heat restore at a 14.5 A meter needs 16.1 A: refused. Crediting the
+    // learned 11.4 A would have admitted it on a saving nobody measured as a cut.
+    const book = {
+      "abdullah|gen|heat:level:2>3": { ewmaAmps: 8, samples: 5, updatedAt: T },
+      "abdullah|gen|heat:level:1>2": { ewmaAmps: 3.4, samples: 5, updatedAt: T },
+    };
+    const p = heatRaise(
+      [
+        ac("abdullah", { currentLevel: 3, needDelta: 1, acMode: HEAT }),
+        ac("najat", { on: false, shed: true, needDelta: 4, acMode: HEAT }),
+      ],
+      { smoothedAmps: 14.5, headroomAmps: 1.2, book },
+    );
+    expect(p.commands).toEqual([]);
+    const refused = p.decisions.find((d) => d.deviceId === "najat");
+    expect(refused?.blockedBy).toBe("no headroom");
+    expect(refused?.detail).toContain("floors 16.1A vs 15.9A");
+  });
+
+  it("review P2a: a learned 11 A heat L1 to L3 jump prices the room's L3 envelope (17.0 A, not 15.6 A)", () => {
+    // Najat sits at heat L3 with a trusted 11 A learned L1 to L3 jump. Her
+    // envelope was the 3.0 + 6.6 A of single steps (11.9 A); the jump she was
+    // admitted and debited at says 13.3 A. A cool peer's L2 (3.8 A cap) then
+    // read 15.7 A against the 15.9 A ceiling and shipped; it is 17.1 A.
+    const book = { "najat|gen|heat:level:1>3": { ewmaAmps: 11, samples: 2, updatedAt: T } };
+    const p = heatRaise(
+      [
+        // Najat is the hotter room, so she is neither harvestable nor a donor.
+        ac("najat", { currentLevel: 3, needDelta: 5, acMode: HEAT }),
+        ac("abdullah", { currentLevel: 1, needDelta: 3, acMode: COOL }),
+      ],
+      { smoothedAmps: 9, headroomAmps: 6.7, book },
+    );
+    expect(p.commands.filter((c) => c.deviceId === "abdullah")).toEqual([]);
+    const refused = p.decisions.find((d) => d.deviceId === "abdullah" && d.blockedBy === "physics envelope");
+    expect(refused?.detail).toContain("worst case 17.1A");
+  });
+
+  it("review P2b: an old 8 A learned heat turn-on does not veto its own 4.6 A probe in the envelope", () => {
+    // A running peer capped at 8 A (cool L3, floor L3 so no floor-down helps)
+    // and a 10 A meter. The plain heat price is a stale 8 A, so admission
+    // falls to the probe (4.6 A, no bounce evidence): 10 + 4.6 fits the meter,
+    // and 8 + 4.6 fits the envelope. Charging the envelope the 8 A plain price
+    // read 16 A against the 15.9 A ceiling and refused the room.
+    const probeCfg: LevelingConfigV2 = {
+      ...heatCfg,
+      genAmpModels: { ...heatCfg.genAmpModels, abdu: { baseAmps: 4.2, stepAmps: 1.9 } },
+    };
+    const book = { "najat|gen|heat:on@L1": { ewmaAmps: 8, samples: 6, updatedAt: T } };
+    const p = heatRaise(
+      [
+        ac("abdu", { currentLevel: 3, minLevel: 3, needDelta: 1, acMode: COOL }),
+        ac("najat", { on: false, shed: true, needDelta: 4, acMode: HEAT }),
+      ],
+      { smoothedAmps: 10, headroomAmps: 5.7, book, config: probeCfg },
+    );
+    expect(p.commands).toEqual([{ deviceId: "najat", kind: "power_on", level: 1, reason: "restore", fan: 1 }]);
+    expect(p.probeRestoreIds).toEqual(["najat"]);
+    // The envelope at floors is judged at the selected price too.
+    // Abdu held at his L3 floor (8 A) and Abdullah at cool L3 (5.3 A, floor L1):
+    // only the floor-down fits, 13 − 3.0 + 4.6 = 14.6 A on the meter and
+    // 8 + 2.3 + 4.6 = 14.9 A in the envelope. At the 8 A plain price the
+    // at-floors envelope read 18.3 A and refused it.
+    const atFloors = heatRaise(
+      [
+        ac("abdu", { currentLevel: 3, minLevel: 3, needDelta: 1, acMode: COOL }),
+        ac("abdullah", { currentLevel: 3, needDelta: 0.5, acMode: COOL }),
+        ac("najat", { on: false, shed: true, needDelta: 4, acMode: HEAT }),
+      ],
+      { smoothedAmps: 13, headroomAmps: 2.7, book, config: probeCfg },
+    );
+    expect(atFloors.commands).toContainEqual({ deviceId: "abdullah", kind: "set_level", level: 1 });
+    expect(atFloors.commands).toContainEqual({ deviceId: "najat", kind: "power_on", level: 1, reason: "restore", fan: 1 });
+  });
+
+  it("recheck P2b: a shed bar never buys a swap for a heat room whose 4.6 A probe fits the no-bar meter", () => {
+    // 10 A meter, a 12 A shed bar, a stale 8 A learned heat turn-on and an
+    // eligible 4.6 A probe. With the bar both prices fail; without it the probe
+    // fits (14.6 A), so the bar is the only blocker and the room waits it out.
+    // Testing only the 8 A plain price there called the bar innocent and the
+    // swap shut a 5 A peer off to restore at 8 A.
+    const swapCfg: LevelingConfigV2 = {
+      ...heatCfg,
+      genAmpModels: { ...heatCfg.genAmpModels, abdu: { baseAmps: 4.2, stepAmps: 0.8 } },
+    };
+    const book = { "najat|gen|heat:on@L1": { ewmaAmps: 8, samples: 6, updatedAt: T } };
+    const p = heatRaise(
+      [
+        ac("abdu", { currentLevel: 2, minLevel: 2, needDelta: 0.5, acMode: COOL }),
+        ac("abdullah", { currentLevel: 1, needDelta: 0.3, acMode: COOL }),
+        ac("najat", { on: false, shed: true, needDelta: 4, acMode: HEAT }),
+      ],
+      { smoothedAmps: 10, headroomAmps: 5.7, book, config: swapCfg, swapAllowed: true, shedBarAmps: (id) => (id === "najat" ? 12 : 0) },
+    );
+    expect(p.commands).toEqual([]);
+    expect(p.swap).toBeNull();
+    const held = p.decisions.find((d) => d.deviceId === "najat");
+    expect(held?.blockedBy).toBe("own shed trough");
+    expect(p.reservedAmps).toBeCloseTo(4.6, 9);
+  });
+});
+
+// Recheck 2 (2026-11-30): a generator heat start owes its start price for its
+// whole timed ramp (with no spend credit for the shared rise, recheck 4), and a later start never
+// inherits the rise an earlier, closed one already accounted for.
+describe("generator heat start ramps (recheck 2)", () => {
+  const HEAT = 4;
+  const heatCfg: LevelingConfigV2 = {
+    ...cfg,
+    genLimitAmps: 16,
+    genAmpModels: {
+      najat: { baseAmps: 2.3, stepAmps: 1.5 },
+      abdullah: { baseAmps: 2.3, stepAmps: 1.5 },
+    },
+  };
+  const pricing = (overrides: Partial<Parameters<typeof heatStartPricing>[0]> = {}) =>
+    heatStartPricing({ book: {}, now: T, pacing: initialPacingState("gen"), fanHolds: {}, ...overrides });
+  const starting = (id: string, overrides: Partial<AcView> = {}) =>
+    ac(id, { ramping: true, acMode: HEAT, rampBaselineAmps: 8, rampAbsorbedAmps: 5, ...overrides });
+
+  it("18.5 A overlap: two open 4.6 A heat starts on one 5 A shared rise owe the whole 9.2 A to a spender", () => {
+    // Recheck 4: this was 4.2 A (the pool credited them the 5 A). The meter
+    // cannot say that rise is theirs (a 3.4 A water heater read as their
+    // landing, 19.2 A), so an open heat start is credited none of it here.
+    const debit = rampDebitAmps([starting("najat"), starting("abdullah")], 13, heatCfg, "gen", pricing());
+    expect(debit).toBeCloseTo(9.2, 9);
+    // The heat start stays in the pool: a cool ramp beside it is still
+    // credited only its own share of the 5 A (2.3 of 6.9), never the whole rise.
+    const mixed = rampDebitAmps([starting("najat"), starting("abdullah", { acMode: 1 })], 13, heatCfg, "gen", pricing());
+    expect(mixed).toBeCloseTo(4.6 + 2.3 - (5 * 2.3) / 6.9, 9);
+    // Each start alone is priced at its full heat start (twice the 2.3 A cap).
+    expect(heatStartOwedAmps(starting("najat"), heatCfg, "gen", pricing())).toBeCloseTo(4.6, 9);
+    // Cool and grid ramps keep the model figure.
+    expect(heatStartOwedAmps(starting("najat", { acMode: 1 }), heatCfg, "gen", pricing())).toBeNull();
+    expect(heatStartOwedAmps(starting("najat"), heatCfg, "grid", pricing())).toBeNull();
+  });
+
+  it("an ON seen on a stale meter opens the same ramp with zero absorption credit", () => {
+    // No baseline: nothing the meter shows can be credited to it.
+    const stale = starting("najat", { rampBaselineAmps: null, rampAbsorbedAmps: null, startBaselineAmps: null });
+    expect(rampDebitAmps([stale], 13, heatCfg, "gen", pricing())).toBeCloseTo(4.6, 9);
+  });
+
+  it("a held probe keeps its start basis past the 315 s restore lookup (never a cheaper learned plain price)", () => {
+    // Najat was restored at the 4.6 A probe 330 s ago and her ramp, armed
+    // then, is still held open by a power-event hold. Since then two fresh
+    // grades taught a 3.0 A heat turn-on. The projection's own 315 s lookup
+    // no longer calls her a restore of ours, which priced her at that 3.0 A.
+    const book = { "najat|gen|heat:on@L1": { ewmaAmps: 3, samples: 2, updatedAt: T } };
+    const pacing = noteAttempt(initialPacingState("gen"), "najat", "restore", T - 330_000, 9);
+    const fanHolds = { najat: { deviceId: "najat", originalFan: 3, lastSetFan: 1, heldAt: T - 330_000, gentle: true } };
+    const held = starting("najat", { rampBaselineAmps: 9, rampAbsorbedAmps: 0 });
+    const live = pricing({ book, pacing, fanHolds });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", live)).toBeCloseTo(3, 9);
+    const anchored = pricing({ book, pacing, fanHolds, rampArmedAt: () => T - 330_000 });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", anchored)).toBeCloseTo(4.6, 9);
+    // A ramp armed long after that restore (a hand ON) is not repriced as it.
+    const later = pricing({ book, pacing, fanHolds, rampArmedAt: () => T - 10_000 });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", later)).toBeCloseTo(3, 9);
+  });
+
+  it("recheck 3: the probe basis rides on the ramp, not on the fan hold a user fan change can end", () => {
+    // The same held probe at +330 s, after the user moved the fan: the
+    // leveler's hold is gone and its gentle flag with it. The debit fell from
+    // 4.6 A to the 3.0 A learned plain price with the same ramp and the same
+    // restore attempt. The ramp itself remembers it was opened by a probe.
+    const book = { "najat|gen|heat:on@L1": { ewmaAmps: 3, samples: 2, updatedAt: T } };
+    const pacing = noteAttempt(initialPacingState("gen"), "najat", "restore", T - 330_000, 9);
+    const held = starting("najat", { rampBaselineAmps: 9, rampAbsorbedAmps: 0 });
+    const noHold = pricing({ book, pacing, fanHolds: {}, rampArmedAt: () => T - 330_000, rampProbe: () => true });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", noHold)).toBeCloseTo(4.6, 9);
+    // The same inside the projection's own 315 s lookup (the fan moved at +100 s).
+    const early = noteAttempt(initialPacingState("gen"), "najat", "restore", T - 100_000, 9);
+    const moved = pricing({ book, pacing: early, fanHolds: {}, rampArmedAt: () => T - 100_000, rampProbe: () => true });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", moved)).toBeCloseTo(4.6, 9);
+    // A ramp a plain restore opened stays plain.
+    const plain = pricing({ book, pacing, fanHolds: {}, rampArmedAt: () => T - 330_000, rampProbe: () => false });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", plain)).toBeCloseTo(3, 9);
+  });
+
+  it("recheck 3: the at-arm restore lookup is bounded on both sides of the arm", () => {
+    // The ramp armed 700 s ago (a held restart); a restore attempt 400 s ago
+    // came AFTER that arm, so it did not start this ramp and is no basis for it.
+    const book = { "najat|gen|heat:on@L1": { ewmaAmps: 3, samples: 2, updatedAt: T } };
+    const fanHolds = { najat: { deviceId: "najat", originalFan: 3, lastSetFan: 1, heldAt: T - 400_000, gentle: true } };
+    const held = starting("najat", { rampBaselineAmps: 9, rampAbsorbedAmps: 0 });
+    const after = noteAttempt(initialPacingState("gen"), "najat", "restore", T - 400_000, 9);
+    const armedBefore = pricing({ book, pacing: after, fanHolds, rampArmedAt: () => T - 700_000 });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", armedBefore)).toBeCloseTo(3, 9);
+    // An attempt up to 315 s BEFORE the arm (the shadow confirming a restore
+    // re-arms it) still started it, and one older than that did not.
+    const before = noteAttempt(initialPacingState("gen"), "najat", "restore", T - 700_000, 9);
+    const confirmed = pricing({ book, pacing: before, fanHolds, rampArmedAt: () => T - 400_000 });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", confirmed)).toBeCloseTo(4.6, 9);
+    const stale = pricing({ book, pacing: before, fanHolds, rampArmedAt: () => T - 380_000 });
+    expect(heatStartOwedAmps(held, heatCfg, "gen", stale)).toBeCloseTo(3, 9);
+  });
+
+  it("staggered expiry: a closed start's WHOLE price is withheld from what a still-open start may claim", () => {
+    // Both armed at 8 A, the meter at 13 A (A's 4.6 A plus B's 0.4 A).
+    const closedA = { committedAmps: 4.6 };
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: 8, ratchetAmps: 5 }, 13)).toBeCloseTo(4.6, 9);
+    // Recheck 3: B armed 3.4 A above A (a water heater came on between the two
+    // arms, none of it A's compressor). A's 4.6 A landed after B's arm and B
+    // idles at 0.4 A. The rise between the arms was once taken for A's own and
+    // only 1.2 A withheld: B owed 0.8 A with 4.2 A to land. All 4.6 A is
+    // withheld, so B keeps a 0.4 A claim and owes 4.2 A.
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: 11.4, ratchetAmps: 5 }, 16.4)).toBeCloseTo(4.6, 9);
+    // The same reading where A really had landed before B armed: nothing tells
+    // the two apart, so B gives up as much (the safe side: its own 3 A rise).
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: 10, ratchetAmps: 3 }, 13)).toBeCloseTo(3, 9);
+    // Never more than B can currently claim, and nothing from a ramp with no baseline.
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: 8, ratchetAmps: 1 }, 9)).toBeCloseTo(1, 9);
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: null, ratchetAmps: null }, 13)).toBe(0);
+    // A second start closing later takes its own whole price out of what the
+    // first closure left B: both prices are withheld.
+    expect(closedRampOverlapAmps(closedA, { baselineAmps: 12.6, ratchetAmps: 5 }, 17.6)).toBeCloseTo(4.6, 9);
   });
 });

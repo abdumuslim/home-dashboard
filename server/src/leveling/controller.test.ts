@@ -1782,6 +1782,676 @@ describe("LevelingControllerV2 — a raise is learned over the whole compressor 
   });
 });
 
+// Generator HEAT prices (2026-11-30, owner: heat prices only). A heat room is
+// priced, debited and learned under its own `heat:` keys; its level rise is
+// left 480 s to land before it is learned; a window whose room changes between
+// heat and not-heat is never learned.
+describe("LevelingControllerV2: generator heat prices", () => {
+  const heatRig = async () => {
+    const mock = createGradePool();
+    // Ceiling L2, so the raise under test is the ONLY one. No amp model for
+    // "a": the {2 A, 1 A/level} fallback, so its unlearned heat L1 to L2 step
+    // is the 2.8 A seed (twice its 1 A step is less).
+    const device = { id: "a", name: "a", power: true, mode: 4, generatorMode: 1, maxGeneratorLevel: 2, fanSpeed: 1 };
+    const deps: LevelingDeps = {
+      ...createDeps(),
+      getTclCloud: () =>
+        ({
+          sendControl: async (_id: string, cmd: string, value: number) => {
+            if (cmd === "set_generator_mode") device.generatorMode = value;
+          },
+          executeAcAction: async () => undefined,
+        }) as never,
+    };
+    const controller = new LevelingControllerV2(mock.pool, deps);
+    await controller.ensureLoaded();
+    const ctx = [
+      { device: device as never, managed: true, needTier: "full" as const, needDelta: 3, slotGenCap: null, slotKey: null },
+    ];
+    let flip = 1;
+    const run = async (genAmps: number, steps: number) => {
+      for (let i = 0; i < steps; i++) {
+        flip = -flip;
+        controller.onPowerReading({ current_1: 0, current_2: genAmps + 0.01 * flip } as never);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx, 30);
+      }
+    };
+    const jumpDebit = () =>
+      (controller as unknown as { jumpDebit: Map<string, { amps: number }> }).jumpDebit.get("a");
+    const rows = (transition: string) => mock.costs.filter((c) => c.deviceId === "a" && c.transition === transition);
+    return { device, run, jumpDebit, rows, mock };
+  };
+
+  it("debits a heat raise at the heat price, waits 480 s, then learns it under its heat: key", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const { device, run, jumpDebit, rows } = await heatRig();
+      await run(8, 8); // calm: the heat raise ships
+      expect(device.generatorMode).toBe(2);
+      // The jump debit armed after the send reads the same heat price admission charged.
+      expect(jumpDebit()?.amps).toBeCloseTo(2.8, 9);
+      // 250 s of the full rise: a cool raise would have learned by now.
+      await run(11, 50);
+      expect(rows("heat:level:1>2")).toEqual([]);
+      expect(rows("level:1>2")).toEqual([]);
+      // Past 480 s it learns, under the heat key only.
+      await run(11, 50);
+      const learned = rows("heat:level:1>2");
+      expect(learned.length).toBe(1);
+      expect(learned[0].ewma).toBeGreaterThan(2.9);
+      expect(rows("level:1>2")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("discards the grade when the room switches out of heat inside the window", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const { device, run, rows, mock } = await heatRig();
+      await run(8, 8);
+      expect(device.generatorMode).toBe(2);
+      await run(11, 10);
+      // Someone switches the room to cool mid-window. The rise the meter shows
+      // from here belongs to neither mode's step.
+      device.mode = 1;
+      await run(11, 120);
+      expect(mock.costs.filter((c) => c.deviceId === "a")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("review P2c: a peer's grade sent 320 s after a heat rise is not learned while that rise still lands", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const mock = createGradePool();
+      const mk = (id: string) => ({ id, name: id, power: true, mode: 4, generatorMode: 1, maxGeneratorLevel: 2, fanSpeed: 1 });
+      const a = mk("a");
+      const b = mk("b");
+      const devices = [a, b];
+      const deps: LevelingDeps = {
+        ...createDeps(),
+        getTclCloud: () =>
+          ({
+            sendControl: async (id: string, cmd: string, value: number) => {
+              const d = devices.find((x) => x.id === id);
+              if (d != null && cmd === "set_generator_mode") d.generatorMode = value;
+            },
+            executeAcAction: async () => undefined,
+          }) as never,
+      };
+      const controller = new LevelingControllerV2(mock.pool, deps);
+      await controller.ensureLoaded();
+      const need = { a: 3, b: -1 };
+      const ctx = () =>
+        devices.map((d) => ({
+          device: d as never, managed: true, needTier: "full" as const,
+          needDelta: need[d.id as "a" | "b"], slotGenCap: null, slotKey: null,
+        }));
+      let flip = 1;
+      const step = async (genAmps: number) => {
+        flip = -flip;
+        controller.onPowerReading({ current_1: 0, current_2: genAmps + 0.01 * flip } as never);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx(), 30);
+      };
+      for (let i = 0; i < 40 && a.generatorMode === 1; i++) await step(8);
+      expect(a.generatorMode).toBe(2);
+      const aAt = Date.now();
+      // Heat lands slowly: nothing on the meter yet when b wants its step.
+      while (Date.now() - aAt < 315_000) await step(8);
+      need.b = 3;
+      for (let i = 0; i < 20 && b.generatorMode === 1; i++) await step(8);
+      expect(b.generatorMode).toBe(2);
+      const bAfter = Date.now() - aAt;
+      expect(bAfter).toBeGreaterThan(315_000);
+      expect(bAfter).toBeLessThan(480_000);
+      // Both rises arrive now: 3 A of a's plus 3 A of b's on the whole-house meter.
+      for (let i = 0; i < 110; i++) await step(14);
+      // b's window would have read 6 A for its 3 A step. Never learned.
+      expect(mock.costs.filter((c) => c.transition.includes("level:1>2"))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("review P2d: a hand raise checks the price in the mode it was sent with (preset Cool/Heat at an 11 A meter)", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const handRaise = async (cachedMode: number, explicitMode: number | undefined) => {
+        const mock = createGradePool();
+        const device = { id: "a", name: "a", power: true, mode: cachedMode, generatorMode: 2, maxGeneratorLevel: 3, fanSpeed: 1 };
+        const deps: LevelingDeps = {
+          ...createDeps(),
+          getTclCloud: () => ({ sendControl: async () => undefined, executeAcAction: async () => undefined }) as never,
+        };
+        const controller = new LevelingControllerV2(mock.pool, deps);
+        await controller.ensureLoaded();
+        const ctx = [{ device: device as never, managed: true, needTier: "full" as const, needDelta: 3, slotGenCap: null, slotKey: null }];
+        // Five readings: enough samples for the breaker check, short of the raise calm.
+        for (let i = 0; i < 5; i++) {
+          controller.onPowerReading({ current_1: 0, current_2: 11 + 0.01 * (i % 2) } as never);
+          vi.advanceTimersByTime(5_000);
+          await controller.tick(ctx, 30);
+        }
+        // The route asks first, before it publishes (recheck P2d): the side-effect
+        // free check must give the very verdict the hand raise then gets.
+        const asked = controller.checkUserGenLevel("a", 3, explicitMode);
+        const applied = await controller.onUserGenLevel("a", 3, explicitMode);
+        expect(asked).toEqual(applied);
+        return applied;
+      };
+      // Cool L2 to L3 is the 1 A model step: 12 A fits under 14.9 A.
+      expect((await handRaise(1, undefined)).reverted).toBe(false);
+      // The preset switched the room to HEAT with L3: 11 + 6.6 A does not fit.
+      expect(await handRaise(1, 4)).toEqual({ reverted: true, level: 2 });
+      // …and a preset to Cool on a room cached as Heat is priced as Cool.
+      expect((await handRaise(4, 1)).reverted).toBe(false);
+      expect((await handRaise(4, undefined)).reverted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck P1a: a heat ON observed on a stale meter still owes its heat start price when readings resume", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const mock = createGradePool({ genLimitAmps: 16 }, ["b"]);
+      const a = { id: "a", name: "a", power: false, mode: 4, generatorMode: 1, maxGeneratorLevel: 3, fanSpeed: 1 };
+      const b = { id: "b", name: "b", power: false, mode: 4, generatorMode: 1, maxGeneratorLevel: 3, fanSpeed: 1 };
+      const devices = [a, b];
+      const sent: string[] = [];
+      const deps: LevelingDeps = {
+        ...createDeps(),
+        getTclCloud: () =>
+          ({
+            sendControl: async (id: string, cmd: string, value: number) => {
+              sent.push(`${id} ${cmd}=${value}`);
+              const d = devices.find((x) => x.id === id);
+              if (d == null) return;
+              if (cmd === "set_generator_mode") d.generatorMode = value;
+              if (cmd === "set_power") d.power = value === 1;
+            },
+            executeAcAction: async (id: string, action: { power?: number; generator_mode?: number }) => {
+              sent.push(`${id} action ${JSON.stringify(action)}`);
+              const d = devices.find((x) => x.id === id);
+              if (d != null && action.power === 1) d.power = true;
+            },
+          }) as never,
+      };
+      const controller = new LevelingControllerV2(mock.pool, deps);
+      await controller.ensureLoaded();
+      const ctx = () =>
+        devices.map((d) => ({ device: d as never, managed: true, needTier: "full" as const, needDelta: 3, slotGenCap: null, slotKey: null }));
+      let flip = 1;
+      const reading = async (genAmps: number) => {
+        flip = -flip;
+        controller.onPowerReading({ current_1: 0, current_2: genAmps + 0.01 * flip } as never);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx(), 30);
+      };
+      await reading(9);
+      await reading(9);
+      // The ESP goes quiet for 16 s, and that is when the shadow shows `a` ON.
+      vi.advanceTimersByTime(16_000);
+      a.power = true;
+      await controller.tick(ctx(), 30);
+      // Readings resume. Both rooms' unlearned heat starts cost 4 A (twice the
+      // fallback 2 A model): 9 + 4 owed by `a` + 4 for `b` is over 15.9 A.
+      for (let i = 0; i < 12; i++) await reading(9);
+      expect(sent.filter((c) => c.startsWith("b "))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck P2c: a generator heat rise does not discard a clean grid grade after the changeover", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const mock = createGradePool();
+      const a = { id: "a", name: "a", power: true, mode: 4, generatorMode: 1, maxGeneratorLevel: 2, fanSpeed: 1 };
+      const b = { id: "b", name: "b", power: true, mode: 1, generatorMode: 1, maxGeneratorLevel: 2, fanSpeed: 1 };
+      const devices = [a, b];
+      const deps: LevelingDeps = {
+        ...createDeps(),
+        getTclCloud: () =>
+          ({
+            sendControl: async (id: string, cmd: string, value: number) => {
+              const d = devices.find((x) => x.id === id);
+              if (d != null && cmd === "set_generator_mode") d.generatorMode = value;
+            },
+            executeAcAction: async () => undefined,
+          }) as never,
+      };
+      const controller = new LevelingControllerV2(mock.pool, deps);
+      await controller.ensureLoaded();
+      const need = { a: 3, b: -1 };
+      const ctx = () =>
+        devices.map((d) => ({
+          device: d as never, managed: true, needTier: "full" as const,
+          needDelta: need[d.id as "a" | "b"], slotGenCap: null, slotKey: null,
+        }));
+      let flip = 1;
+      const step = async (gen: number, grid: number) => {
+        flip = -flip;
+        controller.onPowerReading({ current_1: grid > 0 ? grid + 0.01 * flip : 0, current_2: gen > 0 ? gen + 0.01 * flip : 0 } as never);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx(), 30);
+      };
+      for (let i = 0; i < 40 && a.generatorMode === 1; i++) await step(8, 0);
+      expect(a.generatorMode).toBe(2);
+      const aAt = Date.now();
+      // The changeover: grid from here on.
+      while (Date.now() - aAt < 320_000) await step(0, 8);
+      need.b = 3;
+      for (let i = 0; i < 20 && b.generatorMode === 1; i++) await step(0, 8);
+      expect(b.generatorMode).toBe(2);
+      expect(Date.now() - aAt).toBeLessThan(480_000);
+      // A clean grid L1 to L2 step: +1.5 A, nothing else moving.
+      for (let i = 0; i < 60; i++) await step(0, 9.5);
+      const learned = mock.costs.filter((c) => c.deviceId === "b" && c.transition === "level:1>2");
+      expect(learned.length).toBe(1);
+      expect(learned[0].ewma).toBeGreaterThan(1.4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 2 P2: a heat raise still in flight across gen to grid to gen does not stamp the new session's learning clock", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const mock = createGradePool();
+      const mk = (id: string) => ({ id, name: id, power: true, mode: 4, generatorMode: 1, maxGeneratorLevel: 2, fanSpeed: 1 });
+      const a = mk("a");
+      const b = mk("b");
+      const devices = [a, b];
+      // a's first level send hangs in the cloud until the test lets it go.
+      let gate: Promise<void> | null = null;
+      let openGate: () => void = () => undefined;
+      let sawSend: () => void = () => undefined;
+      const sendSeen = new Promise<void>((resolve) => {
+        sawSend = resolve;
+      });
+      const deps: LevelingDeps = {
+        ...createDeps(),
+        getTclCloud: () =>
+          ({
+            sendControl: async (id: string, cmd: string, value: number) => {
+              if (id === "a" && cmd === "set_generator_mode" && gate == null) {
+                gate = new Promise<void>((resolve) => {
+                  openGate = resolve;
+                });
+                sawSend();
+                await gate;
+              }
+              const d = devices.find((x) => x.id === id);
+              if (d != null && cmd === "set_generator_mode") d.generatorMode = value;
+            },
+            executeAcAction: async () => undefined,
+          }) as never,
+      };
+      const controller = new LevelingControllerV2(mock.pool, deps);
+      await controller.ensureLoaded();
+      const need = { a: 3, b: -1 };
+      const ctx = () =>
+        devices.map((d) => ({
+          device: d as never, managed: true, needTier: "full" as const,
+          needDelta: need[d.id as "a" | "b"], slotGenCap: null, slotKey: null,
+        }));
+      let flip = 1;
+      const read = (gen: number, grid: number) => {
+        flip = -flip;
+        controller.onPowerReading({ current_1: grid > 0 ? grid + 0.01 * flip : 0, current_2: gen > 0 ? gen + 0.01 * flip : 0 } as never);
+      };
+      const step = async (gen: number) => {
+        read(gen, 0);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx(), 30);
+      };
+      // A calm 7 A generator: a's heat L1 to L2 goes out and its send hangs.
+      // (7 A, not 5: the two rooms' restarts after the changeover below are
+      // charged 8 A of heat start prices, and a meter 2 A or more under that
+      // reads as restarts still pending and holds their ramps, recheck 3.)
+      let inFlight: Promise<void> | null = null;
+      for (let i = 0; i < 40 && inFlight == null; i++) {
+        read(7, 0);
+        vi.advanceTimersByTime(5_000);
+        const tick = controller.tick(ctx(), 30);
+        if ((await Promise.race([tick.then(() => "done"), sendSeen.then(() => "sent")])) === "sent") inFlight = tick;
+      }
+      expect(inFlight).not.toBeNull();
+      const aAt = Date.now();
+      need.a = -1;
+      // While it hangs the line goes to grid and back: a new generator session.
+      for (let i = 0; i < 3; i++) {
+        read(0, 7);
+        vi.advanceTimersByTime(5_000);
+      }
+      for (let i = 0; i < 2; i++) {
+        read(7, 0);
+        vi.advanceTimersByTime(5_000);
+      }
+      openGate();
+      await inFlight;
+      // The new session, quiet until b's own heat step 325 s after a's send:
+      // past every ordinary settle window, inside a's 480 s heat window.
+      while (Date.now() - aAt < 320_000) await step(7);
+      need.b = 3;
+      for (let i = 0; i < 20 && b.generatorMode === 1; i++) await step(7);
+      expect(b.generatorMode).toBe(2);
+      const bAfter = Date.now() - aAt;
+      expect(bAfter).toBeGreaterThan(315_000);
+      expect(bAfter).toBeLessThan(480_000);
+      // A clean +3 A step and nothing else moving: b learns it.
+      for (let i = 0; i < 110; i++) await step(10);
+      const learned = mock.costs.filter((c) => c.deviceId === "b" && c.transition === "heat:level:1>2");
+      expect(learned.length).toBe(1);
+      expect(learned[0].ewma).toBeGreaterThan(2.9);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 2 P2: the preset precheck caps only a generator heat level (cool on gen and heat on grid answer as before)", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const rig = async (cachedMode: number, reading: { grid: number; gen: number }) => {
+        const mock = createGradePool({ genLimitAmps: 16, gridLimitAmps: 27 });
+        const device = { id: "a", name: "a", power: true, mode: cachedMode, generatorMode: 2, maxGeneratorLevel: 3, fanSpeed: 1 };
+        const deps: LevelingDeps = {
+          ...createDeps(),
+          getTclCloud: () => ({ sendControl: async () => undefined, executeAcAction: async () => undefined }) as never,
+        };
+        const controller = new LevelingControllerV2(mock.pool, deps);
+        await controller.ensureLoaded();
+        const ctx = [{ device: device as never, managed: true, needTier: "full" as const, needDelta: 3, slotGenCap: null, slotKey: null }];
+        for (let i = 0; i < 5; i++) {
+          const jitter = 0.01 * (i % 2);
+          controller.onPowerReading({
+            current_1: reading.grid > 0 ? reading.grid + jitter : 0,
+            current_2: reading.gen > 0 ? reading.gen + jitter : 0,
+          } as never);
+          vi.advanceTimersByTime(5_000);
+          await controller.tick(ctx, 30);
+        }
+        return controller;
+      };
+      // Cool L2 to L3 at 15.2 A on the 16 A generator: 16.2 A projected. The
+      // precheck stays out of it, exactly like base (publish, then the hand
+      // raise is checked and its refusal is the route's to discard).
+      const coolGen = await rig(1, { grid: 0, gen: 15.2 });
+      expect(coolGen.checkUserGenLevel("a", 3, 1)).toEqual({ reverted: false, level: 3 });
+      expect(coolGen.checkUserGenLevel("a", 3)).toEqual({ reverted: false, level: 3 });
+      expect((await coolGen.onUserGenLevel("a", 3, 1)).reverted).toBe(true);
+      // Heat L2 to L3 at 26.5 A on a 27 A grid: grid is never heat-priced.
+      const heatGrid = await rig(4, { grid: 26.5, gen: 0 });
+      expect(heatGrid.checkUserGenLevel("a", 3, 4)).toEqual({ reverted: false, level: 3 });
+      expect((await heatGrid.onUserGenLevel("a", 3, 4)).reverted).toBe(true);
+      // Heat on the generator (the preset's mode, or the cached one) is capped.
+      const heatGen = await rig(1, { grid: 0, gen: 11 });
+      expect(heatGen.checkUserGenLevel("a", 3, 4)).toEqual({ reverted: true, level: 2 });
+      const cachedHeat = await rig(4, { grid: 0, gen: 11 });
+      expect(cachedHeat.checkUserGenLevel("a", 3)).toEqual({ reverted: true, level: 2 });
+      expect(cachedHeat.checkUserGenLevel("a", 3, 1)).toEqual({ reverted: false, level: 3 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Recheck 3 (2026-11-30). SHELL tests beside the scenario replays, because
+  // scenario.ts only mirrors the hold, the early release and the ramp record.
+  const powerRig = async (
+    devices: Array<{ id: string; name: string; power: boolean; mode: number; generatorMode: number; maxGeneratorLevel: number; fanSpeed: number }>,
+    need: Record<string, number>,
+    configExtra: Record<string, unknown>,
+    shedIds: string[] = [],
+    book: Record<string, { ewmaAmps: number; samples: number; updatedAt: number }> = {},
+    /** false: the firmware ignores level commands, so the room stays at the level the test set. */
+    applyLevels = true,
+    /** Runs inside the cloud await of every `executeAcAction`, before it answers. */
+    duringAction?: (id: string, action: { power?: number }) => Promise<void>,
+  ) => {
+    const mock = createGradePool({ genLimitAmps: 16, ...configExtra }, shedIds, book);
+    const sent: string[] = [];
+    const deps: LevelingDeps = {
+      ...createDeps(),
+      getTclCloud: () =>
+        ({
+          sendControl: async (id: string, cmd: string, value: number) => {
+            sent.push(`${id} ${cmd}=${value}`);
+            const d = devices.find((x) => x.id === id);
+            if (d == null) return;
+            if (cmd === "set_generator_mode" && applyLevels) d.generatorMode = value;
+            if (cmd === "set_power") d.power = value === 1;
+          },
+          executeAcAction: async (id: string, action: { power?: number }) => {
+            sent.push(`${id} action ${JSON.stringify(action)}`);
+            await duringAction?.(id, action);
+            const d = devices.find((x) => x.id === id);
+            if (d != null && action.power != null) d.power = action.power === 1;
+          },
+        }) as never,
+    };
+    const controller = new LevelingControllerV2(mock.pool, deps);
+    await controller.ensureLoaded();
+    const ctx = () =>
+      devices.map((d) => ({
+        device: d as never, managed: true, needTier: "full" as const, needDelta: need[d.id], slotGenCap: null, slotKey: null,
+      }));
+    let flip = 1;
+    const run = async (reading: { grid?: number; gen?: number }, steps: number) => {
+      for (let i = 0; i < steps; i++) {
+        flip = -flip;
+        const jitter = 0.01 * flip;
+        controller.onPowerReading({
+          current_1: reading.grid != null ? reading.grid + jitter : 0,
+          current_2: reading.gen != null ? reading.gen + jitter : 0,
+        } as never);
+        vi.advanceTimersByTime(5_000);
+        await controller.tick(ctx(), 30);
+      }
+    };
+    const turnedOn = (id: string) => sent.filter((c) => c.startsWith(`${id} `) && (c.includes("set_power=1") || c.includes('"power":1')));
+    return { controller, sent, run, turnedOn };
+  };
+  const heatAc = (id: string, power: boolean, mode = 4) =>
+    ({ id, name: id, power, mode, generatorMode: 1, maxGeneratorLevel: 3, fanSpeed: 1 });
+
+  it("recheck 3 P1: a slow heat restart on a 4 A house is held open on its start price", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      // `a` is a 5 A model room (a 10 A heat start). The changeover restarts
+      // it into restart protection and the generator carries the 4 A house
+      // alone for 400 s. 5 − 4 A is under the dead-window gap, so the hold
+      // never opened on the running model and the 10 A start debit ran out
+      // with the 240 s window (the scenario replay restores a peer under it).
+      const restartOf = async (mode: number) => {
+        const rig = await powerRig(
+          [{ ...heatAc("a", true, mode), generatorMode: 3 }],
+          { a: 3 },
+          {
+            ampModels: { a: { baseAmps: 2, stepAmps: 1 } },
+            genAmpModels: { a: { baseAmps: 5, stepAmps: 1.5 } },
+          },
+        );
+        await rig.run({ grid: 8 }, 40); // 4 A of house under `a` at grid L3
+        await rig.run({ gen: 4 }, 80);
+        return rig;
+      };
+      // Held on the START price (10 − 4 A): the ramp, and its debit, are still open.
+      const heat = await restartOf(4);
+      expect(heat.controller.rampWindowOpen("a")).toBe(true);
+      // A COOL restart keeps the base rule: its 5 A model is 1 A over the
+      // meter, no hold, and its window runs out at 240 s.
+      const cool = await restartOf(1);
+      expect(cool.controller.rampWindowOpen("a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 3 P1: a cool ramp is not released on amps while a heat ramp is open beside it", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const rig = async (peerMode: number) => {
+        const { controller, run } = await powerRig(
+          [heatAc("c", true, 1), heatAc("h", true, peerMode)],
+          { c: 0, h: 0 },
+          { genAmpModels: { c: { baseAmps: 3, stepAmps: 1.5 }, h: { baseAmps: 2.3, stepAmps: 1.5 } } },
+        );
+        await run({ gen: 4 }, 12);
+        controller.rearmRamp(["c", "h"]); // both anchored on the 4 A house
+        // The peer's 4.6 A arrives and holds: 130 s, well past the 45 s plateau.
+        await run({ gen: 8.6 }, 26);
+        return controller;
+      };
+      // Beside a HEAT ramp the rise may be that start's: the cool window stays.
+      const mixed = await rig(4);
+      expect(mixed.rampWindowOpen("h")).toBe(true);
+      expect(mixed.rampWindowOpen("c")).toBe(true);
+      // Two cool rooms release on the same reading, exactly as before.
+      const cool = await rig(1);
+      expect(cool.rampWindowOpen("c")).toBe(false);
+      expect(cool.rampWindowOpen("h")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 3 P2: the preset precheck only refuses an actual increase (the confirmed level at 15.945 A is allowed)", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const a = { ...heatAc("a", true), generatorMode: 2 };
+      const { controller, run } = await powerRig([a], { a: 3 }, {}, [], {}, false);
+      await run({ gen: 15.945 }, 5);
+      // The room already runs at L2: a Heat + L2 preset adds nothing.
+      expect(controller.checkUserGenLevel("a", 2, 4)).toEqual({ reverted: false, level: 2 });
+      expect(controller.checkUserGenLevel("a", 2)).toEqual({ reverted: false, level: 2 });
+      // A reduction is allowed and an increase is still refused, as before.
+      expect(controller.checkUserGenLevel("a", 1, 4)).toEqual({ reverted: false, level: 1 });
+      expect(controller.checkUserGenLevel("a", 3, 4)).toEqual({ reverted: true, level: 2 });
+      // The check itself never pins: the breaker's fallback is not a user target.
+      const pins = (controller as unknown as { manualTarget: Map<string, number> }).manualTarget;
+      expect(pins.has("a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 3 P2: a probe restore keeps its probe price for its whole ramp, whatever happens to its fan hold", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      // Two shed heat rooms on a 7.5 A house. `b` has a stale 9 A learned heat
+      // turn-on, so it comes back at the 4.6 A probe (7.5 + 9 does not fit);
+      // `c` costs 4.6 A and cannot fit beside that debit (16.7 A).
+      const T0 = Date.now();
+      const { controller, run, turnedOn } = await powerRig(
+        [heatAc("b", false), heatAc("c", false)],
+        { b: 4, c: 3 },
+        {
+          priority: ["b", "c"],
+          genAmpModels: { b: { baseAmps: 2.3, stepAmps: 1.5 }, c: { baseAmps: 2.3, stepAmps: 1.5 } },
+        },
+        ["b", "c"],
+        { "b|gen|heat:on@L1": { ewmaAmps: 9, samples: 6, updatedAt: T0 } },
+      );
+      for (let i = 0; i < 40 && turnedOn("b").length === 0; i++) await run({ gen: 7.5 }, 1);
+      expect(turnedOn("b").length).toBe(1);
+      expect(turnedOn("c")).toEqual([]);
+      await run({ gen: 7.5 }, 4);
+      // The user moves b's fan (the leveler's hold on it ends), and two fresh
+      // grades have taught a 3.0 A heat turn-on by now. b's compressor has not
+      // landed: the meter is still the house.
+      await controller.onUserFanChange("b");
+      const shell = controller as unknown as { book: Record<string, { ewmaAmps: number; samples: number; updatedAt: number }> };
+      shell.book = { ...shell.book, "b|gen|heat:on@L1": { ewmaAmps: 3, samples: 2, updatedAt: Date.now() } };
+      // b still owes the 4.6 A it was admitted at: 7.5 + 4.6 + 4.6 A does not
+      // fit. Priced at the 3.0 A plain figure, c was restored into 15.1 A.
+      await run({ gen: 7.5 }, 24);
+      expect(turnedOn("c")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recheck 4 P1: a fan change that lands inside the restore send does not erase the ramp's probe flag", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      // The same house as the test above, but the user moves b's fan while its
+      // restore is still in the cloud: the leveler's hold on it ends before
+      // the ramp is armed. The arm read the live hold, found none, and recorded
+      // a plain start; c was restored 30 s later into 7.5 + 4.6 + 4.6 A.
+      const T0 = Date.now();
+      const shell: { controller?: LevelingControllerV2 } = {};
+      const { controller, run, turnedOn } = await powerRig(
+        [heatAc("b", false), heatAc("c", false)],
+        { b: 4, c: 3 },
+        {
+          priority: ["b", "c"],
+          genAmpModels: { b: { baseAmps: 2.3, stepAmps: 1.5 }, c: { baseAmps: 2.3, stepAmps: 1.5 } },
+        },
+        ["b", "c"],
+        { "b|gen|heat:on@L1": { ewmaAmps: 9, samples: 6, updatedAt: T0 } },
+        true,
+        async (id, action) => {
+          if (id === "b" && action.power === 1) await shell.controller?.onUserFanChange("b");
+        },
+      );
+      shell.controller = controller;
+      for (let i = 0; i < 40 && turnedOn("b").length === 0; i++) await run({ gen: 7.5 }, 1);
+      expect(turnedOn("b").length).toBe(1);
+      expect(turnedOn("c")).toEqual([]);
+      expect(controller.hasFanHold("b")).toBe(false);
+      // The plan that issued the restore says it was the probe: the ramp keeps it.
+      const state = controller as unknown as {
+        rampArm: Map<string, { at: number; probe: boolean }>;
+        book: Record<string, { ewmaAmps: number; samples: number; updatedAt: number }>;
+      };
+      expect(state.rampArm.get("b")?.probe).toBe(true);
+      // Two fresh grades have taught a 3.0 A heat turn-on; b's compressor has
+      // not landed. It still owes the 4.6 A it was admitted at, so c waits.
+      state.book = { ...state.book, "b|gen|heat:on@L1": { ewmaAmps: 3, samples: 2, updatedAt: Date.now() } };
+      await run({ gen: 7.5 }, 24);
+      expect(turnedOn("c")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a cool room still learns under the plain key after the ordinary 240 s ramp", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-27T07:10:00Z"));
+      const { device, run, jumpDebit, rows } = await heatRig();
+      device.mode = 1;
+      await run(8, 8);
+      expect(device.generatorMode).toBe(2);
+      // Cool: the model step, exactly as before.
+      expect(jumpDebit()?.amps).toBeCloseTo(1, 9);
+      await run(11, 60);
+      expect(rows("level:1>2").length).toBe(1);
+      expect(rows("heat:level:1>2")).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // Contamination is direction-aware so a full-ramp window is affordable: on a
 // busy gen evening batches land every 30–60s, and marking every one of them a
 // contaminant would mean nothing is ever learned. A batch that only REMOVES

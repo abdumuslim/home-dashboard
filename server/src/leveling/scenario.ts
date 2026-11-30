@@ -29,7 +29,7 @@ import {
   noteBatch,
   type ModeState,
 } from "./modes.js";
-import { GRADE_TURN_ON_MS, plan, type PlanOutput } from "./pipeline.js";
+import { GRADE_TURN_ON_MS, heatStartPricing, plan, type PlanOutput } from "./pipeline.js";
 import {
   ATTEMPT_BLAME_WINDOW_MS,
   attemptedRecently,
@@ -48,10 +48,21 @@ import {
 } from "./pacing.js";
 import type { FanHolds } from "./fan-trim.js";
 import type { CostBook } from "./costs.js";
-import { fanTrimSavings, raiseJumpAmps, restoreCostAmps, turnOnAmps } from "./costs.js";
+import { fanTrimSavings, HEAT_MODE, raiseJumpAmps, turnOnAmps } from "./costs.js";
 import { ceilOf, floorOf, nextSubFloorWatch, type SubFloorWatch, worstCaseLevel } from "./needs.js";
 import { DEMOTE_HYSTERESIS_C } from "./demote.js";
-import { absorbedSharesAmps, EXTERNAL_ON_DONOR_SHIELD_MS, rampDebitAmps, SWAP_QUIET_AFTER_OVER_MS } from "./raise.js";
+import {
+  absorbedSharesAmps,
+  closedRampOverlapAmps,
+  EXTERNAL_ON_DONOR_SHIELD_MS,
+  heatStartOwedAmps,
+  openRampRecords,
+  rampDebitAmps,
+  startPriceAmps,
+  SWAP_QUIET_AFTER_OVER_MS,
+  type HeatStartPricing,
+  type OpenRampRecord,
+} from "./raise.js";
 import {
   armDropCooldown,
   EXTERNAL_ON_VOID_MS,
@@ -133,6 +144,8 @@ export interface SimAcSetup {
   restartDelayMs?: number;
   /** Firmware silently ignores these level commands (unreachable). */
   ignoreLevels?: number[];
+  /** TCL operating mode (4 = heat): shell parity with `AcView.acMode`, so heat prices reach the harness. */
+  acMode?: number;
 }
 
 interface SimAc {
@@ -189,6 +202,8 @@ interface SimAc {
   rampGrowthAbsorbed: number;
   /** When the current ramp window armed (shell: powerEventRamp.armedAt). */
   rampArmedAt: number;
+  /** The restore that opened this ramp shipped at the probe price (shell: `rampArm.probe`). */
+  rampProbe: boolean;
   /** This ramp was opened by a power event, so it may be held (shell: powerEventRamp). */
   powerEventRamp: boolean;
   /** Dead-window extension of the ramp window (shell: an extended rampUntil). */
@@ -310,6 +325,8 @@ export class Scenario {
   private entryCollapseSince: number | null = null;
   private entryCollapseLatched = false;
   private recoveryAdmissionUntil = 0;
+  /** Shell parity (`controller.openRamps`): the open ramps of the last step, with their prices. */
+  private openRamps = new Map<string, OpenRampRecord>();
   /** Shell parity: rooms on whose shadow has not confirmed (house sampling off). */
   private pendingOn = new Map<string, number>();
   /** Shell parity: rooms that funded a peer's raise → when they were demoted. */
@@ -384,6 +401,7 @@ export class Scenario {
       rampGrowthAt: 0,
       rampGrowthAbsorbed: 0,
       rampArmedAt: 0,
+      rampProbe: false,
       powerEventRamp: false,
       rampHeldUntil: 0,
       compressorIdleUntil: 0,
@@ -403,8 +421,12 @@ export class Scenario {
    * measures absorption against. `powerEvent` marks the two causes that
    * power-cycle a running compressor — those windows close on evidence rather
    * than on the clock (shell: `powerEventRamp` / `holdPowerEventRamps`).
+   * `probe` comes from a restore of ours alone; any other arm keeps the flag of
+   * a ramp that is still open and starts a closed one without it (shell:
+   * `rampArm`).
    */
-  private startRamp(ac: SimAc, opts: { powerEvent?: boolean } = {}): void {
+  private startRamp(ac: SimAc, opts: { powerEvent?: boolean; probe?: boolean } = {}): void {
+    ac.rampProbe = opts.probe ?? (this.isRamping(ac) && ac.rampProbe);
     ac.turnedOnAt = this.now;
     ac.rampArmedAt = this.now;
     ac.powerEventRamp = opts.powerEvent === true;
@@ -452,7 +474,16 @@ export class Scenario {
       // Shell parity (`maybeReleaseRampEarly`): amp evidence retires the window
       // before the clock — fully absorbed, or plateaued above the started bar.
       const line = this.line;
-      if (line !== "none" && (this.isRamping(ac) || ac.powerEventRamp) && !ac.rampReleased) {
+      if (
+        line !== "none" && (this.isRamping(ac) || ac.powerEventRamp) && !ac.rampReleased &&
+        // Shell parity (recheck 2): a generator heat ramp is never released on
+        // amps; it closes on its timed window, holds included.
+        !(line === "gen" && ac.setup.acMode === HEAT_MODE) &&
+        // Shell parity (recheck 3, `heatRampAwaitsClosure`): nor is any other
+        // generator ramp while a heat ramp is open beside it, or closed and
+        // not yet swept.
+        !(line === "gen" && [...this.openRamps].some(([id, r]) => id !== ac.setup.deviceId && r.heat))
+      ) {
         const proof = rampProvenDone({
           absorbedAmps: ac.rampAbsorbed,
           committedAmps: rampCommittedAmps(
@@ -464,6 +495,46 @@ export class Scenario {
           now: this.now,
         });
         if (proof != null) ac.rampReleased = true;
+      }
+    }
+  }
+
+  /** Shell parity (`heatStartPricing` with the shell's `rampArmedAt`). */
+  private heatPricing(): HeatStartPricing {
+    return heatStartPricing({
+      book: this.book,
+      now: this.now,
+      pacing: this.pacing,
+      fanHolds: this.fanHolds,
+      rampArmedAt: (deviceId) => this.sim(deviceId).rampArmedAt || undefined,
+      rampProbe: (deviceId) => this.sim(deviceId).rampProbe,
+    });
+  }
+
+  /**
+   * Shell parity (`controller.settleClosedRamps`, recheck 2): a ramp open on
+   * the last step whose window has closed gives up nothing itself, but every
+   * still-open ramp loses that whole price out of its own claim
+   * (`closedRampOverlapAmps`), when a generator heat start is on either side.
+   */
+  private settleClosedRamps(): void {
+    if (this.openRamps.size === 0 || this.line !== "gen") return;
+    const view = meterView(this.meterState, this.now);
+    for (const [closedId, closed] of [...this.openRamps]) {
+      if (this.isRamping(this.sim(closedId))) continue;
+      this.openRamps.delete(closedId);
+      for (const [openId, still] of this.openRamps) {
+        const ac = this.sim(openId);
+        if (!this.isRamping(ac) || (!closed.heat && !still.heat) || ac.rampBaseline == null) continue;
+        const withheld = closedRampOverlapAmps(
+          closed,
+          { baselineAmps: ac.rampBaseline, ratchetAmps: ac.rampAbsorbed },
+          view.smoothedAmps,
+        );
+        if (!(withheld > 0)) continue;
+        ac.rampBaseline += withheld;
+        ac.rampAbsorbed = Math.max(0, ac.rampAbsorbed - withheld);
+        ac.rampGrowthAbsorbed = Math.max(0, ac.rampGrowthAbsorbed - withheld);
       }
     }
   }
@@ -503,14 +574,29 @@ export class Scenario {
         currentLevel: this.observedLevelOf(a),
         maxLevel: 3,
       }));
-    const dead = houseIsDead(
-      modeledGapAmps({
-        smoothedAmps: view.smoothedAmps,
-        acs: running,
-        config: this.cfg,
-        source: this.line,
-        commandedCutCreditAmps: view.commandedCutCreditAmps,
-      }),
+    const line = this.line;
+    const gapAmps = modeledGapAmps({
+      smoothedAmps: view.smoothedAmps,
+      acs: running,
+      config: this.cfg,
+      source: line,
+      commandedCutCreditAmps: view.commandedCutCreditAmps,
+    });
+    const dead = houseIsDead(gapAmps);
+    // Shell parity (recheck 3): a generator heat restart still under review is
+    // counted at its START price in the gap its own hold is judged on. Local
+    // to the hold: `dead` still decides the direct house sample below.
+    const heatRestart = (ac: SimAc): boolean => line === "gen" && ac.setup.acMode === HEAT_MODE;
+    const heatGapAmps = running.reduce(
+      (gap, r) =>
+        heatRestart(this.sim(r.deviceId)) && this.sim(r.deviceId).powerEventRamp
+          ? gap + Math.max(
+              0,
+              turnOnAmps(this.book, this.cfg, r.deviceId, line, r.currentLevel, r.maxLevel, this.now, HEAT_MODE).amps -
+                rampCommittedAmps(r, this.cfg, line),
+            )
+          : gap,
+      gapAmps,
     );
     for (const ac of this.acs) {
       if (!ac.powerEventRamp) continue;
@@ -544,7 +630,8 @@ export class Scenario {
       const modeled = running.find((r) => r.deviceId === ac.setup.deviceId);
       const landed =
         modeled != null && rampAbsorptionLanded(ac.rampAbsorbed, modeled, this.cfg, this.line);
-      if (modeled == null || landed || !dead || this.now >= ac.rampArmedAt + 3 * rampMs) {
+      const roomDead = heatRestart(ac) ? houseIsDead(heatGapAmps) : dead;
+      if (modeled == null || landed || !roomDead || this.now >= ac.rampArmedAt + 3 * rampMs) {
         ac.powerEventRamp = false;
         continue;
       }
@@ -613,6 +700,8 @@ export class Scenario {
     // against the envelope on EVERY gen entry — not only after a latched
     // collapse. Free when the arithmetic fits.
     this.recoveryAdmissionUntil = line === "gen" ? this.now + FLOORS_MAX_MS : 0;
+    // Shell parity (source_changed): no ramp record crosses the changeover.
+    this.openRamps.clear();
   }
 
   /** Breaker trips: the AC circuits go dead, a small residual stays on the line. */
@@ -695,6 +784,7 @@ export class Scenario {
     ac.rampGrowthAt = 0;
     ac.rampGrowthAbsorbed = 0;
     ac.turnedOnAt = 0;
+    ac.rampProbe = false;
     ac.powerEventRamp = false;
     ac.rampHeldUntil = 0;
     ac.compressorIdleUntil = 0;
@@ -1043,6 +1133,7 @@ export class Scenario {
       return {
         deviceId: ac.setup.deviceId,
         name: ac.setup.name ?? ac.setup.deviceId,
+        acMode: ac.setup.acMode,
         on: ac.on,
         managed: true,
         shed: ac.shed,
@@ -1115,14 +1206,21 @@ export class Scenario {
         (v.startBaselineAmps != null || this.freshlyOn.includes(v.deviceId)),
     );
     if (starting.length === 0) return undefined;
-    const committed = starting.map((v) => {
-      const ours = attemptedWithin(this.pacing, v.deviceId, "restore", GRADE_TURN_ON_MS, this.now);
-      return ours
-        ? restoreCostAmps(this.book, this.cfg, v.deviceId, source, floorOf(v), v.maxLevel, this.now, {
-            gentle: this.fanHolds[v.deviceId]?.gentle === true,
-          }).amps
-        : turnOnAmps(this.book, this.cfg, v.deviceId, source, v.envelopeLevel, v.maxLevel, this.now).amps;
-    });
+    // Shell parity: a generator heat start is priced as its ramp debit prices it.
+    const heatPricing = this.heatPricing();
+    const committed = starting.map(
+      (v) =>
+        heatStartOwedAmps(v, this.cfg, source, heatPricing) ??
+        startPriceAmps(
+          v,
+          attemptedWithin(this.pacing, v.deviceId, "restore", GRADE_TURN_ON_MS, this.now),
+          this.fanHolds[v.deviceId]?.gentle === true,
+          this.book,
+          this.cfg,
+          source,
+          this.now,
+        ),
+    );
     // Shell parity (controller.projectedExtraAmps): ONE shared absorption pool
     // across everything that is starting, never the whole rise per room.
     const absorbed = absorbedSharesAmps(
@@ -1151,7 +1249,9 @@ export class Scenario {
           if (this.line === "gen" && cmd.level > ac.shadowLevel && ac.shadowLevel >= 1) {
             const view = meterView(this.meterState, this.now);
             ac.jumpDebit = {
-              amps: raiseJumpAmps(this.book, this.cfg, ac.setup.deviceId, "gen", ac.shadowLevel, cmd.level, 3, this.now).amps,
+              amps: raiseJumpAmps(
+                this.book, this.cfg, ac.setup.deviceId, "gen", ac.shadowLevel, cmd.level, 3, this.now, ac.setup.acMode,
+              ).amps,
               baseline: view.sampleCount >= 2 && !view.frozen ? view.smoothedAmps : null,
               absorbed: 0,
               until: this.now + 240_000,
@@ -1177,6 +1277,8 @@ export class Scenario {
           ac.sentLevels = [];
           ac.warmStartLevel = null;
           ac.startBaseline = null;
+          // Shell parity: an off ends the ramp, and its record with it.
+          ac.rampProbe = false;
           // The controller's model of the device flips now; the physical
           // compressor keeps drawing until the cloud actually delivers the off.
           ac.drawingUntil = this.now + (ac.setup.offLagMs ?? 0);
@@ -1200,7 +1302,10 @@ export class Scenario {
           ac.shadowLevelAt = 0;
           ac.sentLevels = [];
           ac.drawingUntil = 0;
-          this.startRamp(ac);
+          // Shell parity: the hold of the plan that issued this restore says
+          // whether it shipped at the probe price (never the live holds, which
+          // a user fan change can end mid-send in the shell, recheck 4).
+          this.startRamp(ac, { probe: out.fanHolds[cmd.deviceId]?.gentle === true });
           // Gentle restore pins the fan; the hold itself rides in out.fanHolds
           // (recorded by the pipeline, assigned in step()).
           if (cmd.fan != null) ac.fan = cmd.fan;
@@ -1324,11 +1429,21 @@ export class Scenario {
     // its timer — decided BEFORE the views, because the views are where the
     // window becomes `AcView.ramping`.
     const houseIsDirect = this.holdPowerEventRamps();
+    // Shell parity (`settleClosedRamps`): a closed window's price is withheld
+    // from every still-open ramp's claim, before the views read the baselines.
+    this.settleClosedRamps();
     this.assessEntryCollapse();
 
     // FLOORS / GRID_FULL exit checks against confirmed shadows + ramps.
     const views = this.buildViews();
     const view = meterView(this.meterState, this.now);
+    const heatPricing = this.heatPricing();
+    // Shell parity (`controller.openRamps`): remember what each open ramp was charged.
+    if (view.source === "gen") {
+      this.openRamps = openRampRecords(views, this.cfg, view.source, heatPricing);
+    } else if (view.source === "grid") {
+      this.openRamps.clear();
+    }
     const onManaged = views.filter((v) => v.on && v.managed && !v.shed);
     this.modeState = clearFloorsIfDone(this.modeState, {
       allConfirmedAtFloor: onManaged.every((v) => v.currentLevel > 0 && v.currentLevel <= floorOf(v)),
@@ -1349,7 +1464,7 @@ export class Scenario {
         this.modeState,
         {
           commandedCutTotalAmps: view.commandedCutTotalAmps,
-          unabsorbedSpendAmps: rampDebitAmps(views, view.smoothedAmps, this.cfg, settleLine),
+          unabsorbedSpendAmps: rampDebitAmps(views, view.smoothedAmps, this.cfg, settleLine, heatPricing),
         },
         this.now,
       );
@@ -1442,6 +1557,10 @@ export class Scenario {
       overLimitActedRecently:
         this.lastOverLimitActAt != null &&
         this.now - this.lastOverLimitActAt < SWAP_QUIET_AFTER_OVER_MS,
+      // Shell parity: when each open ramp armed and whether its restore was
+      // the probe (a held heat start keeps its basis).
+      rampArmedAt: (deviceId) => this.sim(deviceId).rampArmedAt || undefined,
+      rampProbe: (deviceId) => this.sim(deviceId).rampProbe,
     });
     this.freshlyOn = [];
     this.plans.push(out);

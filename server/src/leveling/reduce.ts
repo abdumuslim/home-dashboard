@@ -460,7 +460,7 @@ export function planReduction(input: ReduceInput): ReducePlan {
       const levelChanged = level !== ac.currentLevel;
       const levelSavings = levelChanged && level < effFrom
         ? ac.currentLevel > 0
-          ? levelCutSavings(book, config, ac.deviceId, source, effFrom, level, ac.maxLevel, now)
+          ? levelCutSavings(book, config, ac.deviceId, source, effFrom, level, ac.maxLevel, now, ac.acMode)
           : baselineDraw - steadyDraw(level, ac.maxLevel, model)
         : 0;
       for (const fanChoice of fanChoices(level)) {

@@ -3104,3 +3104,435 @@ describe("ACCEPTANCE: grid entry and the grid roomy lane (2026-09-27)", () => {
     expect(s.plans.some((p) => p.reason.startsWith("over_"))).toBe(false);
   });
 });
+
+describe("27 Nov 2026 winter gen trip: heat steps priced with the cool book", () => {
+  // 07:12 to 07:15 UTC Najat went L1 to L2 to L3 in HEAT on the 16 A
+  // generator. The planner priced L3 at the 1.5 A model step; the whole-house
+  // meter rose about +6.6 A and the breaker went. A heat compressor's caps are
+  // nothing like the cool ones: about +2.8 A for L1 to L2 and +6.6 A for L2 to
+  // L3 on this 1-ton room.
+  const winterCfg: LevelingConfigV2 = {
+    ...cfg,
+    genLimitAmps: 16,
+    priority: ["najat", "abdullah"],
+    genAmpModels: {
+      najat: { baseAmps: 2.3, stepAmps: 1.5 },
+      abdullah: { baseAmps: 2.3, stepAmps: 1.5 },
+    },
+  };
+  const rooms = (acMode: number | undefined): SimAcSetup[] => [
+    // Cold room, heat demand above every cap: each level is fully drawn.
+    { deviceId: "najat", capAmps: [2.3, 5.1, 11.7], demandAmps: 12, needDelta: 4, level: 1, rampSeconds: 60, acMode },
+    { deviceId: "abdullah", capAmps: [2.3, 3.8, 5.3], demandAmps: 2.3, needDelta: 0.2, level: 1, rampSeconds: 60, acMode },
+  ];
+  const peakOver = (s: Scenario, seconds: number): number => {
+    let peak = s.totalAmps();
+    for (let i = 0; i < seconds / 5; i++) {
+      s.advance(5);
+      peak = Math.max(peak, s.totalAmps());
+    }
+    return peak;
+  };
+
+  it("in heat, L3 is priced honestly and never sent: the line stays under 16 A", () => {
+    const s = new Scenario(winterCfg, rooms(4), { nonAcAmps: 3, source: "gen", seed: 20261127 });
+    const peak = peakOver(s, 20 * 60);
+    const najat = s.commandsSince(0, "set_level").filter((e) => e.cmd.deviceId === "najat");
+    // She still gets the L2 the house can afford…
+    expect(najat.some((e) => (e.cmd as Extract<Command, { kind: "set_level" }>).level === 2)).toBe(true);
+    // …and never the L3 it cannot.
+    expect(najat.some((e) => (e.cmd as Extract<Command, { kind: "set_level" }>).level === 3)).toBe(false);
+    expect(peak).toBeLessThan(16);
+  });
+
+  it("review P1a: a second heat restore cannot spend the amps the first one's start still owes", () => {
+    // Two shed heat rooms on an 8 A house. Each restart really draws 4.6 A at
+    // L1, which is what admission charges (twice the 2.3 A cap). The second
+    // restore used to see the first room's ramp owed at its 2.3 A steady model
+    // while the projection said 4.6 A: both came back and the line rode 17.2 A.
+    const shedHeat = (deviceId: string, needDelta: number): SimAcSetup => ({
+      deviceId, capAmps: [4.6, 5.1, 11.7], demandAmps: 12, needDelta, level: 1, shed: true, rampSeconds: 120, acMode: 4,
+    });
+    const s = new Scenario(winterCfg, [shedHeat("najat", 4), shedHeat("abdullah", 3)], {
+      nonAcAmps: 8, source: "gen", seed: 20261130,
+    });
+    const peak = peakOver(s, 10 * 60);
+    expect(s.commandsSince(0, "power_on").length).toBeGreaterThan(0);
+    expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  it("recheck P1a: a heat start that plateaus below its price keeps owing it (no early release)", () => {
+    // Najat restores first and her compressor sits at 2.3 A for a while (the
+    // model's L1) before it climbs to the 4.6 A her heat start was priced at.
+    // The partial plateau used to release her ramp early, the debit went with
+    // it, Abdullah was admitted at +115 s, and when Najat resumed climbing the
+    // line rode 17.2 A.
+    const shedHeat = (deviceId: string, needDelta: number, demandAmps: number): SimAcSetup => ({
+      deviceId, capAmps: [4.6, 5.1, 11.7], demandAmps, needDelta, level: 1, shed: true, rampSeconds: 30, acMode: 4,
+    });
+    const s = new Scenario(winterCfg, [shedHeat("najat", 4, 2.3), shedHeat("abdullah", 3, 12)], {
+      nonAcAmps: 8, source: "gen", seed: 20261130,
+    });
+    let peak = 0;
+    for (let t = 0; t < 10 * 60; t += 5) {
+      if (t === 150) s.setDemand("najat", 12);
+      s.advance(5);
+      peak = Math.max(peak, s.totalAmps());
+    }
+    expect(s.commandsSince(0, "power_on").map((e) => e.cmd.deviceId)).toContain("najat");
+    expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  it("review P1b: generator entry prices restarting heat rooms at their heat turn-on, not the L1 steady model", () => {
+    // Three heat rooms on grid, a 5 A house, then the changeover: every
+    // compressor restarts at 4.6 A. FLOORS kept all three at 2.3 A each
+    // (11.9 A of rooms) and the line reached 18.8 A before the first shed.
+    // On grid the rooms run up to L3; the grid models match what they draw
+    // there, so the house the controller MEASURES before the changeover is the
+    // real 5 A, not a residual of mispriced heat compressors.
+    const heatRoom = (deviceId: string, needDelta: number): SimAcSetup => ({
+      deviceId, capAmps: [4.6, 5.1, 5.6], demandAmps: 12, needDelta, level: 1, rampSeconds: 60, acMode: 4,
+    });
+    const gridHeat = { baseAmps: 4.6, stepAmps: 0.5 };
+    const s = new Scenario(
+      {
+        ...winterCfg,
+        priority: ["najat", "abdullah", "abdu"],
+        ampModels: { najat: gridHeat, abdullah: gridHeat, abdu: gridHeat },
+        genAmpModels: { ...winterCfg.genAmpModels, abdu: { baseAmps: 2.3, stepAmps: 1.5 } },
+      },
+      [heatRoom("najat", 4), heatRoom("abdullah", 3), heatRoom("abdu", 1)],
+      { nonAcAmps: 5, source: "grid", seed: 20261130 },
+    );
+    s.setNoise(0.05);
+    s.advance(300);
+    const t0 = s.now;
+    s.setSource("gen");
+    // The generator line only: from the first step on it.
+    let peak = 0;
+    for (let i = 0; i < 48; i++) {
+      s.advance(5);
+      peak = Math.max(peak, s.totalAmps());
+    }
+    // Two rooms fit at 4.6 A each on a 5 A house (14.2 A); the coolest waits.
+    expect(s.commandsSince(t0, "power_off").map((e) => e.cmd.deviceId)).toEqual(["abdu"]);
+    expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  describe("recheck 2: a heat start owes its price for its whole timed ramp, out of one shared pool", () => {
+    const threeCfg: LevelingConfigV2 = {
+      ...winterCfg,
+      priority: ["najat", "abdullah", "abdu"],
+      genAmpModels: { ...winterCfg.genAmpModels, abdu: { baseAmps: 2.3, stepAmps: 1.5 } },
+    };
+    // Three shed heat rooms on a 4 A house, each start priced 4.6 A (twice the
+    // 2.3 A cap). Najat and Abdullah come back about 30 s apart; Abdu waits.
+    const shedHeat = (deviceId: string, needDelta: number, demandAmps: number): SimAcSetup => ({
+      deviceId, capAmps: [4.6, 5.1, 11.7], demandAmps, needDelta, level: 1, shed: true, rampSeconds: 30, acMode: 4,
+    });
+    const restoredAt = (s: Scenario, deviceId: string): number | undefined =>
+      s.commandsSince(0, "power_on").find((e) => e.cmd.deviceId === deviceId)?.at;
+
+    it("18.5 A overlap: one 5 A rise cannot clear two 4.6 A starts", () => {
+      // Both compressors sit at 2.5 A (one 5 A rise on the meter), then climb to
+      // their priced 4.6 A inside their windows. Each room's whole-house ratchet
+      // (5 A) used to clear its own 4.6 A price, both windows closed early, Abdu
+      // was restored into the hole, and the climb rode the line to 17.8 A. Both
+      // stay open and owe a spender 4.6 + 4.6 A (no credit for the shared 5 A
+      // since recheck 4; one pool left 4.2 A before that), and Abdu waits.
+      const s = new Scenario(threeCfg, [shedHeat("najat", 4, 2.5), shedHeat("abdullah", 3, 2.5), shedHeat("abdu", 1, 12)], {
+        nonAcAmps: 4, source: "gen", seed: 20261130,
+      });
+      let peak = 0;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        const najatAt = restoredAt(s, "najat");
+        if (najatAt != null && s.now - najatAt === 150_000) {
+          s.setDemand("najat", 12);
+          s.setDemand("abdullah", 12);
+        }
+        peak = Math.max(peak, s.totalAmps());
+      }
+      const najatAt = restoredAt(s, "najat");
+      const abdullahAt = restoredAt(s, "abdullah");
+      expect(najatAt).toBeDefined();
+      expect(abdullahAt).toBeDefined();
+      expect(restoredAt(s, "abdu")).toBeUndefined();
+      expect(peak).toBeLessThanOrEqual(16);
+    });
+
+    it("staggered expiry: the later start does not inherit the rise the earlier one already accounted for", () => {
+      // Abdullah is restored about 30 s after Najat and before her compressor
+      // rises, so both ramps are anchored below the same rise. Her 4.6 A
+      // arrives; his compressor idles at 0.4 A until 250 s after her restore.
+      // When her window closes at 240 s his is still open, and the whole 5 A
+      // rise sits above his anchor: claimed by him, his debit vanished, Abdu was
+      // restored and the climb rode the line to 17.8 A. Her price is accounted
+      // for by her closed window, so his credit is only what rose beyond it.
+      const s = new Scenario(threeCfg, [shedHeat("najat", 4, 0.5), shedHeat("abdullah", 3, 0.4), shedHeat("abdu", 1, 12)], {
+        nonAcAmps: 4, source: "gen", seed: 20261130,
+      });
+      let peak = 0;
+      let climbed = false;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        const najatAt = restoredAt(s, "najat");
+        if (najatAt != null && restoredAt(s, "abdullah") != null && s.sim("najat").demandAmps < 12) {
+          s.setDemand("najat", 12);
+        }
+        if (najatAt != null && s.now - najatAt === 250_000) {
+          s.setDemand("abdullah", 12);
+          climbed = true;
+        }
+        peak = Math.max(peak, s.totalAmps());
+      }
+      const najatAt = restoredAt(s, "najat") as number;
+      const abdullahAt = restoredAt(s, "abdullah") as number;
+      expect(climbed).toBe(true);
+      // Staggered: his window (240 s from his restore) outlives hers past the climb.
+      expect(abdullahAt - najatAt).toBeGreaterThan(10_000);
+      expect(abdullahAt + 240_000).toBeGreaterThan(najatAt + 250_000);
+      const abdu = restoredAt(s, "abdu");
+      if (abdu != null) expect(abdu).toBeGreaterThanOrEqual(abdullahAt + 240_000);
+      expect(peak).toBeLessThanOrEqual(16);
+    });
+
+    it("17.09 A power event: a held heat restart owes its 10 A start price past 240 s, while the hold is open", () => {
+      // A 5 A model room (a 10 A heat start, twice its cap) restarts on a
+      // changeover and sits in restart protection for 400 s on a 2 A house. The
+      // dead-window hold keeps its ramp open past the 240 s window, and the
+      // price used to drop to the 5 A model there: a shed peer came back at
+      // 4.6 A and the compressor landed on top of it. The price lives as long
+      // as the ramp, so the peer waits and the line stays under.
+      const heldCfg: LevelingConfigV2 = {
+        ...winterCfg,
+        ampModels: { najat: { baseAmps: 10, stepAmps: 0.5 }, abdullah: { baseAmps: 4.6, stepAmps: 0.5 } },
+        genAmpModels: { najat: { baseAmps: 5, stepAmps: 1.5 }, abdullah: { baseAmps: 2.3, stepAmps: 1.5 } },
+      };
+      const s = new Scenario(
+        heldCfg,
+        [
+          { deviceId: "najat", capAmps: [10, 10.5, 11], demandAmps: 12, needDelta: 4, level: 1, rampSeconds: 240, restartDelayMs: 400_000, acMode: 4 },
+          { deviceId: "abdullah", capAmps: [4.6, 5.1, 5.6], demandAmps: 12, needDelta: 2, level: 1, rampSeconds: 60, acMode: 4 },
+        ],
+        { nonAcAmps: 2, source: "grid", seed: 20261130 },
+      );
+      s.setNoise(0.05);
+      s.advance(300);
+      const t0 = s.now;
+      s.setSource("gen");
+      let peak = 0;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        peak = Math.max(peak, s.totalAmps());
+      }
+      // Gen entry: 2 + 10 + 4.6 A does not fit, so the cooler room is shed…
+      expect(s.commandsSince(t0, "power_off").map((e) => e.cmd.deviceId)).toEqual(["abdullah"]);
+      // …the restart is still held open after its 240 s window…
+      const held = s.plans.flatMap((p) => p.decisions).filter(
+        (d) => d.at > t0 + 300_000 && d.at < t0 + 400_000 && d.deviceId === "najat" && d.blockedBy === "ramping",
+      );
+      expect(held.length).toBeGreaterThan(0);
+      // …and nothing is restored on the 5 A model while it is.
+      expect(s.commandsSince(t0, "power_on")).toEqual([]);
+      expect(peak).toBeLessThanOrEqual(16);
+    });
+  });
+
+  describe("recheck 3: a slow restart, a mixed heat and cool pair, a house step between two starts", () => {
+    const restoredAt = (s: Scenario, deviceId: string): number | undefined =>
+      s.commandsSince(0, "power_on").find((e) => e.cmd.deviceId === deviceId)?.at;
+
+    it("slow restart: a 4 A house still opens the hold for a heat restart priced at 10 A", () => {
+      // The 17.09 A replay above on a 4 A house. The dead-window test compared
+      // the 5 A running model with the meter: 5 − 4 is under the 2 A gap, so the
+      // hold never opened, the 10 A start debit ran out at 240 s, the shed peer
+      // came back at about +310 s and the compressor landed on top of it at
+      // +400 s. The hold is asked with the heat START price (10 − 4 A): it
+      // opens, the debit lives on with the ramp, and the peer waits.
+      const heldCfg: LevelingConfigV2 = {
+        ...winterCfg,
+        ampModels: { najat: { baseAmps: 10, stepAmps: 0.5 }, abdullah: { baseAmps: 4.6, stepAmps: 0.5 } },
+        genAmpModels: { najat: { baseAmps: 5, stepAmps: 1.5 }, abdullah: { baseAmps: 2.3, stepAmps: 1.5 } },
+      };
+      const s = new Scenario(
+        heldCfg,
+        [
+          { deviceId: "najat", capAmps: [10, 10.5, 11], demandAmps: 12, needDelta: 4, level: 1, rampSeconds: 240, restartDelayMs: 400_000, acMode: 4 },
+          { deviceId: "abdullah", capAmps: [4.6, 5.1, 5.6], demandAmps: 12, needDelta: 2, level: 1, rampSeconds: 60, acMode: 4 },
+        ],
+        { nonAcAmps: 4, source: "grid", seed: 20261130 },
+      );
+      s.setNoise(0.05);
+      s.advance(300);
+      const t0 = s.now;
+      s.setSource("gen");
+      let peak = 0;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        peak = Math.max(peak, s.totalAmps());
+      }
+      expect(peak).toBeLessThanOrEqual(16);
+      expect(s.commandsSince(t0, "power_off").map((e) => e.cmd.deviceId)).toEqual(["abdullah"]);
+      // Held open past its 240 s window, on the start price…
+      const held = s.plans.flatMap((p) => p.decisions).filter(
+        (d) => d.at > t0 + 300_000 && d.at < t0 + 400_000 && d.deviceId === "najat" && d.blockedBy === "ramping",
+      );
+      expect(held.length).toBeGreaterThan(0);
+      // …so the peer is not restored under a compressor that has not started.
+      expect(s.commandsSince(t0, "power_on")).toEqual([]);
+    });
+
+    it("mixed heat and cool: a cool ramp is not released on a heat peer's rise while that heat ramp is open", () => {
+      // Najat (heat, a 4.6 A start) and Abdullah (cool, a 3 A model) come back
+      // about 30 s apart on a 4 A house; Abdu (heat, a 6 A start) waits. Her
+      // 4.6 A arrives and his compressor idles at 0.4 A. His whole-house ratchet
+      // read her rise as his own 3 A landing and released his ramp at about
+      // +115 s, before her window closed and her price could be withheld from
+      // his claim. Her window closed at +240 s, Abdu was restored into the
+      // 15 A that seemed free, and Abdullah's late 3 A rode the line to 17.6 A.
+      const mixedCfg: LevelingConfigV2 = {
+        ...winterCfg,
+        priority: ["najat", "abdullah", "abdu"],
+        genAmpModels: {
+          najat: { baseAmps: 2.3, stepAmps: 1.5 },
+          abdullah: { baseAmps: 3, stepAmps: 1.5 },
+          abdu: { baseAmps: 3, stepAmps: 1.5 },
+        },
+      };
+      const s = new Scenario(
+        mixedCfg,
+        [
+          { deviceId: "najat", capAmps: [4.6, 5.1, 11.7], demandAmps: 0.5, needDelta: 4, level: 1, shed: true, rampSeconds: 30, acMode: 4 },
+          { deviceId: "abdullah", capAmps: [3, 3, 3], demandAmps: 0.4, needDelta: 3, level: 1, shed: true, rampSeconds: 30, acMode: 1 },
+          { deviceId: "abdu", capAmps: [6, 6.5, 7], demandAmps: 12, needDelta: 1, level: 1, shed: true, rampSeconds: 30, acMode: 4 },
+        ],
+        { nonAcAmps: 4, source: "gen", seed: 20261130 },
+      );
+      let peak = 0;
+      let climbed = false;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        const najatAt = restoredAt(s, "najat");
+        if (najatAt != null && restoredAt(s, "abdullah") != null && s.sim("najat").demandAmps < 12) {
+          s.setDemand("najat", 12);
+        }
+        if (najatAt != null && s.now - najatAt === 260_000) {
+          s.setDemand("abdullah", 12);
+          climbed = true;
+        }
+        peak = Math.max(peak, s.totalAmps());
+      }
+      const najatAt = restoredAt(s, "najat") as number;
+      const abdullahAt = restoredAt(s, "abdullah") as number;
+      expect(peak).toBeLessThanOrEqual(16);
+      expect(climbed).toBe(true);
+      // His window (240 s from his restore) is still open when he climbs.
+      expect(abdullahAt - najatAt).toBeGreaterThan(10_000);
+      expect(abdullahAt + 240_000).toBeGreaterThan(najatAt + 260_000);
+      // Abdu never fits: 4 + 4.6 + 3 A of rooms and house leave no 6 A.
+      expect(restoredAt(s, "abdu")).toBeUndefined();
+    });
+
+    it("staggered expiry: a house step between the two anchors is not read as the earlier start's own rise", () => {
+      // Najat is switched on in heat on a 3 A house and a 3.4 A water heater
+      // comes on before Abdullah is switched on 90 s later, so his ramp is
+      // anchored 3.9 A above hers and none of that was her compressor. Her
+      // 4.6 A lands after his anchor; his compressor idles at 0.4 A. When her
+      // window closed the rule took the rise between the anchors for hers and
+      // withheld only 0.7 A of her price: he owed 0.7 A with 4.2 A still to
+      // land. Her own L1 to L2 (3 A) was admitted into that, and his climb
+      // rode the line to 18.4 A. Her whole price is withheld from his claim,
+      // whatever rose between the anchors: he owes 4.2 A and the raise waits.
+      const heat = (deviceId: string, needDelta: number, demandAmps: number): SimAcSetup => ({
+        deviceId, capAmps: [4.6, 7.4, 11.7], demandAmps, needDelta, level: 1, on: false, rampSeconds: 30, acMode: 4,
+      });
+      const s = new Scenario(winterCfg, [heat("najat", 4, 0.5), heat("abdullah", 0.2, 0.4)], {
+        nonAcAmps: 3, source: "gen", seed: 20261130,
+      });
+      s.advance(30);
+      const t0 = s.now;
+      s.turnOn("najat");
+      let peak = 0;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        const since = s.now - t0;
+        if (since === 5_000) s.setNonAc(6.4);
+        if (since === 90_000) s.turnOn("abdullah");
+        if (since === 95_000) s.setDemand("najat", 12);
+        // 30 s before his own window closes (90 s + 240 s).
+        if (since === 300_000) s.setDemand("abdullah", 12);
+        peak = Math.max(peak, s.totalAmps());
+      }
+      expect(peak).toBeLessThanOrEqual(16);
+      // Nothing was spent on his unlanded start while his window was open.
+      const raisedInside = setLevels(s, t0).filter((e) => e.cmd.level > 1 && e.at < t0 + 330_000);
+      expect(raisedInside).toEqual([]);
+      expect(s.commandsSince(t0, "power_off")).toEqual([]);
+    });
+  });
+
+  describe("recheck 4: a house step under two open heat starts", () => {
+    const restoredAt = (s: Scenario, deviceId: string): number | undefined =>
+      s.commandsSince(0, "power_on").find((e) => e.cmd.deviceId === deviceId)?.at;
+
+    it("19.20 A house step: a rise on the shared meter does not pay for heat starts that are still open", () => {
+      // Three shed heat rooms on a 2 A house, each start priced 4.6 A. Najat
+      // and Abdullah come back and both compressors idle at 0.5 A: 9.2 A of
+      // starts against a 1 A rise, 8.2 A owed. A 3.4 A water heater comes on.
+      // The pool read its rise as the two starts landing and the debit fell to
+      // 4.8 A: Abdu was restored into 6.4 + 4.8 + 4.6 A, and when the three
+      // compressors climbed the line reached 19.2 A. The meter cannot say whose
+      // a rise is, so an open heat start is credited none of it on the spend
+      // side: 9.2 A stays owed until the windows close, and Abdu waits.
+      const threeCfg: LevelingConfigV2 = {
+        ...winterCfg,
+        priority: ["najat", "abdullah", "abdu"],
+        genAmpModels: { ...winterCfg.genAmpModels, abdu: { baseAmps: 2.3, stepAmps: 1.5 } },
+      };
+      const shedHeat = (deviceId: string, needDelta: number, demandAmps: number): SimAcSetup => ({
+        deviceId, capAmps: [4.6, 5.1, 11.7], demandAmps, needDelta, level: 1, shed: true, rampSeconds: 30, acMode: 4,
+      });
+      const s = new Scenario(threeCfg, [shedHeat("najat", 4, 0.5), shedHeat("abdullah", 3, 0.5), shedHeat("abdu", 1, 12)], {
+        nonAcAmps: 2, source: "gen", seed: 20261130,
+      });
+      let peak = 0;
+      let stepped = false;
+      let climbed = false;
+      for (let i = 0; i < 160; i++) {
+        s.step();
+        const abdullahAt = restoredAt(s, "abdullah");
+        if (abdullahAt != null && !stepped && s.now - abdullahAt >= 10_000) {
+          s.setNonAc(5.4);
+          stepped = true;
+        }
+        // Both compressors climb 40 s before the first window closes.
+        const najatAt = restoredAt(s, "najat");
+        if (najatAt != null && !climbed && s.now - najatAt >= 200_000) {
+          s.setDemand("najat", 12);
+          s.setDemand("abdullah", 12);
+          climbed = true;
+        }
+        peak = Math.max(peak, s.totalAmps());
+      }
+      const najatAt = restoredAt(s, "najat") as number;
+      const abdullahAt = restoredAt(s, "abdullah") as number;
+      expect(stepped).toBe(true);
+      expect(climbed).toBe(true);
+      expect(abdullahAt).toBeGreaterThan(najatAt);
+      // The third room is not restored while either start is still open…
+      const abdu = restoredAt(s, "abdu");
+      if (abdu != null) expect(abdu).toBeGreaterThanOrEqual(abdullahAt + 240_000);
+      // …and the line stays under the generator limit.
+      expect(peak).toBeLessThanOrEqual(16);
+    });
+  });
+
+  it("the same house priced with the cool book (no heat mode) reproduces the trip", () => {
+    const s = new Scenario(winterCfg, rooms(undefined), { nonAcAmps: 3, source: "gen", seed: 20261127 });
+    const peak = peakOver(s, 20 * 60);
+    const najat = s.commandsSince(0, "set_level").filter((e) => e.cmd.deviceId === "najat");
+    expect(najat.some((e) => (e.cmd as Extract<Command, { kind: "set_level" }>).level === 3)).toBe(true);
+    expect(peak).toBeGreaterThan(16);
+  });
+});

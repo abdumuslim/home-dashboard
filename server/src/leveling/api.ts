@@ -188,7 +188,10 @@ export interface LevelingApi {
   onUserPowerOff(deviceId: string): Promise<void>;
   onUserPowerOn(deviceId: string): Promise<void>;
   onUserFanChange(deviceId: string): Promise<void>;
-  onUserGenLevel(deviceId: string, level: number): Promise<{ reverted: boolean; level: number }>;
+  /** `mode`: the TCL mode the same command set (a preset), read by the generator price check. */
+  onUserGenLevel(deviceId: string, level: number, mode?: number): Promise<{ reverted: boolean; level: number }>;
+  /** `onUserGenLevel`'s verdict without its side effects (the preset route asks before publishing). */
+  checkUserGenLevel?(deviceId: string, level: number, mode?: number): { reverted: boolean; level: number };
   rearmRamp(deviceIds: string[]): void;
   tick(ctx: LevelerDeviceContext[], outdoorTempC: number | null): Promise<void>;
   getStatus(): LevelingStatusV2;

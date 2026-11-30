@@ -41,7 +41,7 @@ import {
   type ModeState,
 } from "./modes.js";
 import { plan, type PlanOutput } from "./pipeline.js";
-import { GRADE_FAN_MS, GRADE_TURN_ON_MS } from "./pipeline.js";
+import { GRADE_FAN_MS, GRADE_TURN_ON_MS, heatStartPricing } from "./pipeline.js";
 import {
   ATTEMPT_BLAME_WINDOW_MS,
   attemptedRecently,
@@ -130,14 +130,31 @@ import {
 } from "./level-hold.js";
 import { DEMOTE_HYSTERESIS_C } from "./demote.js";
 import { powerEventRestartsAcs } from "./power-events.js";
-import { absorbedSharesAmps, EXTERNAL_ON_DONOR_SHIELD_MS, rampDebitAmps, SWAP_QUIET_AFTER_OVER_MS } from "./raise.js";
-import { commandedCutAmpsOf, fanTrimSavings, modelCutAmps, raiseJumpAmps, steadyDraw, modelFor, restoreCostAmps, turnOnAmps, updateCost, type CostBook } from "./costs.js";
+import {
+  absorbedSharesAmps,
+  closedRampOverlapAmps,
+  EXTERNAL_ON_DONOR_SHIELD_MS,
+  heatStartOwedAmps,
+  openRampRecords,
+  rampDebitAmps,
+  startPriceAmps,
+  SWAP_QUIET_AFTER_OVER_MS,
+  type OpenRampRecord,
+} from "./raise.js";
+import { commandedCutAmpsOf, fanTrimSavings, generatorHeat, HEAT_MODE, modeTransition, modelCutAmps, raiseJumpAmps, steadyDraw, modelFor, turnOnAmps, updateCost, type CostBook } from "./costs.js";
 import { LevelingStore } from "./store.js";
-import type { AcView, Command, Decision, MeterState, Mode, PowerSource } from "./types.js";
+import type { AcView, BaseCostTransition, Command, Decision, MeterState, Mode, PowerSource } from "./types.js";
 
 const log = childLogger("leveler2");
 
 const AC_RAMP_MS = 240_000;
+/**
+ * How long a generator HEAT level rise is left to land before its cost is
+ * learned (2026-11-30): the heat compressor keeps climbing past the 240 s cool
+ * ramp, and a sample taken there would teach the book a low heat price.
+ * Learning only: the jump debit and every gate keep their own clocks.
+ */
+const HEAT_LEVEL_LEARN_MS = 480_000;
 /**
  * How long a fresh turn-on is treated as a "start" (priced against the house
  * load measured just before it came on). Same window as the compressor ramp —
@@ -378,7 +395,17 @@ interface PendingGrade {
    * window and is often contaminated by then; the 2026-07-27 bounces never
    * produced one, which is how a wrong-low on@L1 could persist).
    */
-  single: { deviceId: string; transition: string; negate?: boolean } | null;
+  single: {
+    deviceId: string;
+    transition: BaseCostTransition;
+    /**
+     * The room's TCL mode when the batch was SENT (2026-11-30): it picks the
+     * book key (`heat:` for a generator heat room), and a window whose room
+     * changes between heat and not-heat before it learns is discarded.
+     */
+    acMode?: number;
+    negate?: boolean;
+  } | null;
   attempts: Array<{ deviceId: string; kind: "raise" | "restore" }>;
   /**
    * A later batch moved the meter inside this window IN THIS WINDOW'S OWN
@@ -593,6 +620,23 @@ export class LevelingControllerV2 {
    */
   private rampGrowth = new Map<string, { at: number; absorbed: number }>();
   /**
+   * When each ramp last armed (`rearmRamp`), and whether the restore that
+   * opened it shipped at the PROBE price. A generator heat start keeps the
+   * price basis it started on for as long as its ramp is open, held or not
+   * (`heatStartPricing`, recheck 2 2026-11-30). The probe flag lives here, on
+   * the ramp, because the fan hold that also carries it can end first: a user
+   * fan change drops that hold, and the debit then fell from the 4.6 A probe
+   * to a 3.0 A learned plain price mid-ramp (recheck 3). Only read for a
+   * ramping room.
+   */
+  private rampArm = new Map<string, { at: number; probe: boolean }>();
+  /**
+   * The open ramps of the last tick, with the price each was charged (recheck
+   * 2, 2026-11-30): when one closes, the rise it accounted for is withheld from
+   * the ramps still open (`closedRampOverlapAmps`). Generator only.
+   */
+  private openRamps = new Map<string, OpenRampRecord>();
+  /**
    * Ramps opened by a POWER EVENT (changeover, collapse recovery) that are still
    * under evidence review → when they armed, and when (if ever) they were first
    * held past their nominal window.
@@ -767,6 +811,8 @@ export class LevelingControllerV2 {
   /** Devices the collector reports as leveler-managed (opt-outs excluded). */
   private managedIds = new Set<string>();
   private deviceMaxLevel = new Map<string, number>();
+  /** Last TCL mode seen per device (4 = heat): prices a hand-set raise like the planner does. */
+  private deviceModes = new Map<string, number>();
   private armRampOnSourceChange = false;
   private freshlyOn: string[] = [];
   /**
@@ -784,6 +830,14 @@ export class LevelingControllerV2 {
    * settling its way (LEARN_SETTLE_UP_MS / LEARN_SETTLE_DOWN_MS).
    */
   private lastLoadAddAt = 0;
+  /** Last generator HEAT level rise we sent: its sample-eligibility window is `HEAT_LEVEL_LEARN_MS`. */
+  private lastHeatRiseAt = -Infinity;
+  /**
+   * Counts source sessions (every `source_changed`). A batch captures it before
+   * its sends; one still in flight across a changeover belongs to the session
+   * it was sent in and never stamps `lastHeatRiseAt` in the next one (recheck 2).
+   */
+  private sourceSession = 0;
   private lastLoadDropAt = 0;
   /** Throttle for durable blocked-decision rows, keyed `deviceId|blockedBy`. */
   private lastBlockedJournalAt = new Map<string, number>();
@@ -1316,6 +1370,13 @@ export class LevelingControllerV2 {
           this.rampBaseline.clear();
           this.rampAbsorbed.clear();
           this.rampGrowth.clear();
+          this.openRamps.clear();
+          // A heat rise's learning window belongs to the generator session it
+          // was sent in (recheck, 2026-11-30): a clean grid grade after the
+          // changeover is not landing that rise. A batch still in flight
+          // compares this counter before it stamps (recheck 2).
+          this.lastHeatRiseAt = -Infinity;
+          this.sourceSession++;
           // A shed bar is a claim about one line's meter (R9) — 15A of gen and
           // 30A of grid are not the same number, and carrying it across would
           // strand a room off on the roomy source.
@@ -1874,7 +1935,73 @@ export class LevelingControllerV2 {
     this.noteBudgetFreed(`${name} pinned down to L${target}`);
   }
 
-  async onUserGenLevel(deviceId: string, level: number): Promise<{ reverted: boolean; level: number }> {
+  /**
+   * The breaker check a hand-set increment gets in `onUserGenLevel`, alone:
+   * null when it fits. The meter plus the step priced through `raiseJumpAmps`
+   * in `mode` (the mode the same command sets, else the cached one) against the
+   * effective limit less the margin.
+   */
+  private handRaiseBreach(
+    deviceId: string,
+    confirmed: number,
+    target: number,
+    mode: number | undefined,
+    now: number,
+  ): { projectedAmps: number; limitAmps: number; source: PowerSource } | null {
+    const view = meterView(this.meterState, now);
+    const source = view.source;
+    if (source === "none" || view.sampleCount < 4) return null;
+    const jump = raiseJumpAmps(
+      this.book, this.config, deviceId, source, confirmed, target, 3, now, mode ?? this.deviceModes.get(deviceId),
+    );
+    // Derated after a recent trip — a hand-set increment is checked against
+    // the limit the line has actually been holding, like everything else.
+    const limit = effectiveLimit(this.config, source, view.derateAmps);
+    const projectedAmps = view.smoothedAmps + jump.amps;
+    return projectedAmps > limit - this.config.marginAmps ? { projectedAmps, limitAmps: limit, source } : null;
+  }
+
+  /**
+   * Would `onUserGenLevel(deviceId, level, mode)` revert this level? The same
+   * verdict, with no side effect at all (recheck, 2026-11-30): the preset route
+   * asks BEFORE it publishes a profile that switches a room to heat and sends a
+   * level together, so an unsafe level never reaches the device. A reduction,
+   * the level already confirmed, an unknown confirmed level, and an increment
+   * that fits are all allowed.
+   *
+   * GENERATOR HEAT ONLY (recheck 2): in `mode` (the preset's), else the cached
+   * mode. Anything else is allowed here and keeps base behaviour exactly: the
+   * route publishes it, then asks `onUserGenLevel` and discards a refusal.
+   */
+  checkUserGenLevel(deviceId: string, level: number, mode?: number): { reverted: boolean; level: number } {
+    const now = Date.now();
+    const confirmed = baselineStale(this.recon, deviceId) ? null : this.recon[deviceId]?.confirmedLevel ?? null;
+    const maxLevel = 3;
+    const rank = (l: number): number => (l <= 0 ? maxLevel + 1 : Math.min(l, maxLevel));
+    const target = Math.max(1, Math.min(rank(level), maxLevel));
+    if (!generatorHeat(meterView(this.meterState, now).source, mode ?? this.deviceModes.get(deviceId))) {
+      return { reverted: false, level: target };
+    }
+    // Only an actual INCREASE over the confirmed level is checked (recheck 3):
+    // the level the room already runs at adds nothing, and refusing it at a
+    // 15.9 A meter made the route skip the save of a preset it had published
+    // as requested.
+    if (confirmed == null || rank(level) <= rank(confirmed)) return { reverted: false, level: target };
+    return this.handRaiseBreach(deviceId, confirmed, target, mode, now) == null
+      ? { reverted: false, level: target }
+      : { reverted: true, level: Math.max(1, confirmed) };
+  }
+
+  async onUserGenLevel(
+    deviceId: string,
+    level: number,
+    /**
+     * The TCL mode the same command set (a preset can switch to heat AND send
+     * L3 at once), which the price check must read instead of the mode the last
+     * poll cached (2026-11-30). Absent: the cached mode.
+     */
+    mode?: number,
+  ): Promise<{ reverted: boolean; level: number }> {
     await this.ensureLoaded();
     const now = Date.now();
     this.modeState = clearFloorsOnManual(this.modeState);
@@ -1930,20 +2057,13 @@ export class LevelingControllerV2 {
       await this.noteLevelHold(deviceId, 1, this.freshOutdoorC(now), now, "user raised the room off L1 by hand");
     }
     // Increment: hard pin unless the METER says it would breach the breaker.
-    const view = meterView(this.meterState, now);
-    const source = view.source;
-    if (source !== "none" && view.sampleCount >= 4) {
-      const jump = raiseJumpAmps(this.book, this.config, deviceId, source, confirmed, target, maxLevel, now);
-      // Derated after a recent trip — a hand-set increment is checked against
-      // the limit the line has actually been holding, like everything else.
-      const limit = effectiveLimit(this.config, source, view.derateAmps);
-      if (view.smoothedAmps + jump.amps > limit - this.config.marginAmps) {
-        log.warn(
-          `[leveler2] Manual gen increment on ${deviceId} to L${target} projects ` +
-            `${(view.smoothedAmps + jump.amps).toFixed(1)}A > ${limit}A limit on ${source} — reverted to L${confirmed}`,
-        );
-        return { reverted: true, level: Math.max(1, confirmed) };
-      }
+    const breach = this.handRaiseBreach(deviceId, confirmed, target, mode, now);
+    if (breach != null) {
+      log.warn(
+        `[leveler2] Manual gen increment on ${deviceId} to L${target} projects ` +
+          `${breach.projectedAmps.toFixed(1)}A > ${breach.limitAmps}A limit on ${breach.source} — reverted to L${confirmed}`,
+      );
+      return { reverted: true, level: Math.max(1, confirmed) };
     }
     this.manualTarget.set(deviceId, target);
     this.manualCap.delete(deviceId);
@@ -2140,13 +2260,20 @@ export class LevelingControllerV2 {
    * `powerEvent` marks the two causes that POWER-CYCLE a running compressor
    * (changeover, collapse recovery). Those windows may be held open past their
    * timer on evidence — see `holdPowerEventRamps`.
+   *
+   * `probe` is passed by a restore of ours alone: it shipped at the probe price
+   * (`rampArm`). Any other arm keeps the flag of a ramp that is still open (the
+   * shadow confirming that restore, a power event restarting it) and starts a
+   * closed one without it.
    */
-  rearmRamp(deviceIds: string[], opts: { powerEvent?: boolean } = {}): void {
+  rearmRamp(deviceIds: string[], opts: { powerEvent?: boolean; probe?: boolean } = {}): void {
     const now = Date.now();
     const until = now + AC_RAMP_MS;
     const view = meterView(this.meterState, now);
     const baseline = view.source !== "none" && view.sampleCount >= 2 ? view.smoothedAmps : null;
     for (const id of deviceIds) {
+      const stillOpen = (this.rampUntil.get(id) ?? 0) > now;
+      const probe = opts.probe ?? (stillOpen && this.rampArm.get(id)?.probe === true);
       this.rampUntil.set(id, until);
       // A fresh ramp has proven no absorption yet — the previous window's peak
       // is about a compressor start that is over.
@@ -2154,6 +2281,7 @@ export class LevelingControllerV2 {
       // Start the plateau stall clock at arm time, anchored at zero absorption:
       // (b) can only fire `RAMP_SETTLED_STALL_MS` from here at the earliest.
       this.rampGrowth.set(id, { at: now, absorbed: 0 });
+      this.rampArm.set(id, { at: now, probe });
       if (baseline == null) this.rampBaseline.delete(id);
       else this.rampBaseline.set(id, baseline);
       if (opts.powerEvent === true) this.powerEventRamp.set(id, { armedAt: now, heldSince: null });
@@ -2222,6 +2350,30 @@ export class LevelingControllerV2 {
       commandedCutCreditAmps: view.commandedCutCreditAmps,
     });
     const dead = houseIsDead(gapAmps);
+    // A generator HEAT restart is asked the same whole-house question with its
+    // START price (recheck 3, 2026-11-30), the figure its open ramp is charged
+    // (`heatStartOwedAmps`), not its running model: a 5 A model room restarting
+    // on a 4 A house is only 1 A over the meter, under the gap, so the hold
+    // never opened, its 10 A start debit ran out at 240 s with the compressor
+    // still in restart protection, and a peer was restored under it (17.77 A).
+    // The premium is counted for every heat room whose power-event ramp is
+    // still under review, and read by those rooms alone. LOCAL to this hold:
+    // `dead` above still decides the direct house sample below, and the
+    // entry-collapse evidence keeps its own model gap.
+    const heatModes = new Map(ctx.map((c) => [c.device.id, c.device.mode]));
+    const heatRestart = (deviceId: string): boolean =>
+      generatorHeat(source, heatModes.get(deviceId)) && this.powerEventRamp.has(deviceId);
+    const heatGapAmps = running.reduce(
+      (gap, ac) =>
+        heatRestart(ac.deviceId)
+          ? gap + Math.max(
+              0,
+              turnOnAmps(this.book, this.config, ac.deviceId, source, ac.currentLevel, ac.maxLevel, now, HEAT_MODE).amps -
+                rampCommittedAmps(ac, this.config, source),
+            )
+          : gap,
+      gapAmps,
+    );
     for (const [deviceId, ramp] of [...this.powerEventRamp]) {
       // Inside the ordinary window there is nothing to decide: the timer is
       // still doing its job, and NEITHER piece of evidence means anything yet —
@@ -2234,7 +2386,9 @@ export class LevelingControllerV2 {
       const absorbed = this.rampAbsorbed.get(deviceId) ?? 0;
       const capped = now >= ramp.armedAt + POWER_EVENT_RAMP_MAX_MS;
       const landed = ac != null && rampAbsorptionLanded(absorbed, ac, this.config, source);
-      if (ac == null || capped || landed || !dead) {
+      // The gap this room's hold is judged on: a heat restart's start price.
+      const roomGapAmps = generatorHeat(source, heatModes.get(deviceId)) ? heatGapAmps : gapAmps;
+      if (ac == null || capped || landed || !houseIsDead(roomGapAmps)) {
         this.powerEventRamp.delete(deviceId);
         if (ramp.heldSince != null) {
           const why = capped
@@ -2243,7 +2397,7 @@ export class LevelingControllerV2 {
               ? `${absorbed.toFixed(1)}A absorbed`
               : ac == null
                 ? "room off"
-                : `house gap ${gapAmps.toFixed(1)}A`;
+                : `house gap ${roomGapAmps.toFixed(1)}A`;
           log.info(
             `[leveler2] ${this.deviceNames.get(deviceId) ?? deviceId}: compressor dead-window hold released ` +
               `after ${Math.round((now - ramp.heldSince) / 1000)}s (${why})`,
@@ -2261,7 +2415,7 @@ export class LevelingControllerV2 {
         log.info(
           `[leveler2] ${this.deviceNames.get(deviceId) ?? deviceId}: compressor has not started ` +
             `${Math.round((now - ramp.armedAt) / 1000)}s after a power event ` +
-            `(${absorbed.toFixed(1)}A absorbed, house gap ${gapAmps.toFixed(1)}A) — ramp held open`,
+            `(${absorbed.toFixed(1)}A absorbed, house gap ${roomGapAmps.toFixed(1)}A) — ramp held open`,
         );
       }
     }
@@ -2363,6 +2517,25 @@ export class LevelingControllerV2 {
     // to; with no confirm yet there is nothing to price against, so leave the clock.
     const level = this.recon[id]?.confirmedLevel;
     if (level == null || level < 1) return;
+    // A generator HEAT ramp is never released on amps (recheck 2, 2026-11-30):
+    // it owes its start price for its whole timed window, `rampUntil` with any
+    // power-event hold. A whole-house ratchet is no proof THIS start landed:
+    // two heat starts each "absorbed" one shared 5 A rise and released at +95 s
+    // (18.5 A), and a compressor plateaued at its 2.3 A model figure before
+    // climbing on to the 4.6 A it was priced at (17.2 A). The cached mode,
+    // because this runs per reading, between ticks.
+    if (source === "gen" && this.deviceModes.get(id) === HEAT_MODE) return;
+    // …and no other generator ramp is released on amps while a HEAT ramp is
+    // open beside it (recheck 3): the rise this ratchet shows may be that heat
+    // start's, and only the closure sweep (`settleClosedRamps`) can take it
+    // back out of this ramp's claim. A cool room read a heat peer's 4.6 A as
+    // its own 3 A landing and released at +115 s, between two ticks; the heat
+    // window closed at +240 s, a third room was restored, and the cool room's
+    // late climb rode the line to 17.6 A. `openRamps` holds every ramp the
+    // last tick saw open until its closure is swept, so a heat window that has
+    // just timed out still counts here. Mixed generator ramps only: with no
+    // heat ramp recorded this returns nothing, and the grid never records one.
+    if (source === "gen" && this.heatRampAwaitsClosure(id)) return;
     const committed = rampCommittedAmps(
       { deviceId: id, currentLevel: level, maxLevel: this.deviceMaxLevel.get(id) ?? 3 },
       this.config,
@@ -2391,6 +2564,54 @@ export class LevelingControllerV2 {
         ? `[leveler2] ${name}: ramp released early — ${absorbed.toFixed(1)}A of ${committed.toFixed(1)}A absorbed in ${secs}s`
         : `[leveler2] ${name}: ramp released early — plateaued at ${absorbed.toFixed(1)}A of ${committed.toFixed(1)}A after ${secs}s`,
     );
+  }
+
+  /** Is a generator HEAT ramp other than `exceptId`'s still open, or closed and not yet swept? */
+  private heatRampAwaitsClosure(exceptId: string): boolean {
+    for (const [peerId, record] of this.openRamps) if (peerId !== exceptId && record.heat) return true;
+    return false;
+  }
+
+  /**
+   * STAGGERED EXPIRY (recheck 2, 2026-11-30; the rule is `closedRampOverlapAmps`).
+   * For each ramp that was open on the last tick and whose window has closed
+   * since (its timer, a released hold, an off), the price it was charged is
+   * accounted for, so every ramp STILL open gives up that whole price out of
+   * its own claim: its baseline moves up by that much, and its ratchet
+   * and stall anchor down, so the pool, the projection and the ratchet all see
+   * one number. Only where a generator heat start is on either side: an
+   * all-cool generator and the grid keep their base pool. Before `buildViews`,
+   * which reads the baselines; after `holdPowerEventRamps`, which decides
+   * whether a held window is still open.
+   */
+  private settleClosedRamps(ctx: LevelerDeviceContext[], view: ReturnType<typeof meterView>, now: number): void {
+    if (this.openRamps.size === 0 || view.source !== "gen") return;
+    const powered = new Set(ctx.filter((c) => c.device.power).map((c) => c.device.id));
+    const open = (id: string): boolean => (this.rampUntil.get(id) ?? 0) > now && powered.has(id);
+    for (const [closedId, closed] of [...this.openRamps]) {
+      if (open(closedId)) continue;
+      this.openRamps.delete(closedId);
+      for (const [openId, still] of this.openRamps) {
+        if (!open(openId) || (!closed.heat && !still.heat)) continue;
+        const baseline = this.rampBaseline.get(openId);
+        if (baseline == null) continue;
+        const ratchet = this.rampAbsorbed.get(openId) ?? 0;
+        const withheld = closedRampOverlapAmps(
+          closed,
+          { baselineAmps: baseline, ratchetAmps: ratchet },
+          view.smoothedAmps,
+        );
+        if (!(withheld > 0)) continue;
+        this.rampBaseline.set(openId, baseline + withheld);
+        this.rampAbsorbed.set(openId, Math.max(0, ratchet - withheld));
+        const mark = this.rampGrowth.get(openId);
+        if (mark != null) this.rampGrowth.set(openId, { ...mark, absorbed: Math.max(0, mark.absorbed - withheld) });
+        log.info(
+          `[leveler2] ${this.deviceNames.get(openId) ?? openId}: ${withheld.toFixed(1)}A of its ramp's rise was ` +
+            `${this.deviceNames.get(closedId) ?? closedId}'s (closed, ${closed.committedAmps.toFixed(1)}A accounted for): not credited`,
+        );
+      }
+    }
   }
 
   /**
@@ -2550,6 +2771,11 @@ export class LevelingControllerV2 {
     level: number,
     view: ReturnType<typeof meterView>,
     now: number,
+    /**
+     * The room's mode on the view the plan priced it from, so a generator heat
+     * step is debited at the heat price admission charged (2026-11-30).
+     */
+    acMode: number | undefined,
   ): void {
     if (view.source !== "gen") return;
     const from = this.recon[deviceId]?.confirmedLevel;
@@ -2558,7 +2784,7 @@ export class LevelingControllerV2 {
       return;
     }
     const maxLevel = this.deviceMaxLevel.get(deviceId) ?? 3;
-    const jump = raiseJumpAmps(this.book, this.config, deviceId, "gen", from, level, maxLevel, now);
+    const jump = raiseJumpAmps(this.book, this.config, deviceId, "gen", from, level, maxLevel, now, acMode);
     const baseline = view.sampleCount >= 2 && !view.frozen ? view.smoothedAmps : null;
     this.jumpDebit.set(deviceId, {
       amps: jump.amps,
@@ -2743,6 +2969,18 @@ export class LevelingControllerV2 {
     for (const { device, managed, slotKey } of ctx) {
       this.deviceNames.set(device.id, device.name);
       this.deviceMaxLevel.set(device.id, device.maxGeneratorLevel || 3);
+      this.deviceModes.set(device.id, device.mode);
+      // A generator grade window whose room has changed between heat and
+      // not-heat since its batch was sent measures neither mode's compressor:
+      // it still journals, but it never learns (2026-11-30). Sticky, so a
+      // switch there and back inside the window is discarded too.
+      const heatNow = device.mode === HEAT_MODE;
+      this.pendingGrades = this.pendingGrades.map((g) =>
+        !g.contaminated && g.source === "gen" && g.single?.deviceId === device.id &&
+        (g.single.acMode === HEAT_MODE) !== heatNow
+          ? { ...g, contaminated: true }
+          : g,
+      );
       if (managed) this.managedIds.add(device.id);
       else this.managedIds.delete(device.id);
       // Before `buildViews`, so the same tick that ends the pin already plans
@@ -3082,6 +3320,11 @@ export class LevelingControllerV2 {
     // (2026-08-04). Must precede buildViews: that is where `rampUntil` becomes
     // `AcView.ramping`.
     const houseIsDirect = this.holdPowerEventRamps(ctx, view, now);
+    // …and a ramp whose window has now closed (timer, hold released, off) hands
+    // the rise it accounted for out of every still-open ramp's claim (recheck 2,
+    // 2026-11-30). After the hold, which decides whether a window is still open;
+    // before the views, which carry the baselines.
+    this.settleClosedRamps(ctx, view, now);
     // …and a circuit that is dead rather than merely slow to start is a real
     // collapse, latched here because the readings alone cannot see it.
     await this.assessEntryCollapse(ctx, view, now);
@@ -3095,6 +3338,20 @@ export class LevelingControllerV2 {
     // watch stopped being evidence on 2026-08-06; the amp-side armers all live
     // in the grading shell, which runs a full compressor ramp behind this.)
     const acs = this.buildViews(ctx, outdoorTempC, now);
+    // One pricing for every generator heat start this tick: the projection, the
+    // settle exit, the planner's ramp debit and the open-ramp record below.
+    const heatPricing = heatStartPricing({
+      book: this.book, now, pacing: this.pacing, fanHolds: this.fanHolds,
+      rampArmedAt: (id) => this.rampArm.get(id)?.at,
+      rampProbe: (id) => this.rampArm.get(id)?.probe === true,
+    });
+    // Remember what each open ramp was charged, for `settleClosedRamps` on the
+    // tick its window closes. Generator only; kept while the meter is unreadable.
+    if (view.source === "gen") {
+      this.openRamps = openRampRecords(acs, this.config, view.source, heatPricing);
+    } else if (view.source === "grid") {
+      this.openRamps.clear();
+    }
     const onManaged = acs.filter((a) => a.on && a.managed && !a.shed);
     this.modeState = clearFloorsIfDone(this.modeState, {
       allConfirmedAtFloor: onManaged.every((a) => a.currentLevel > 0 && a.currentLevel <= floorOf(a)),
@@ -3116,7 +3373,7 @@ export class LevelingControllerV2 {
         this.modeState,
         {
           commandedCutTotalAmps: view.commandedCutTotalAmps,
-          unabsorbedSpendAmps: rampDebitAmps(acs, view.smoothedAmps, this.config, view.source),
+          unabsorbedSpendAmps: rampDebitAmps(acs, view.smoothedAmps, this.config, view.source, heatPricing),
         },
         now,
       );
@@ -3174,14 +3431,22 @@ export class LevelingControllerV2 {
           (a.startBaselineAmps != null || this.freshlyOn.includes(a.deviceId)),
       );
       if (starting.length > 0) {
-        const committed = starting.map((ac) => {
-          const ours = attemptedWithin(this.pacing, ac.deviceId, "restore", GRADE_TURN_ON_MS, now);
-          return ours
-            ? restoreCostAmps(this.book, this.config, ac.deviceId, source, floorOf(ac), ac.maxLevel, now, {
-                gentle: this.fanHolds[ac.deviceId]?.gentle === true,
-              }).amps
-            : turnOnAmps(this.book, this.config, ac.deviceId, source, ac.envelopeLevel, ac.maxLevel, now).amps;
-        });
+        // `startPriceAmps`: the one definition the heat start ramp debit reads
+        // too, and a generator heat start is priced exactly as that debit
+        // prices it (`heatStartOwedAmps`, recheck 2), into the same pool below.
+        const committed = starting.map(
+          (ac) =>
+            heatStartOwedAmps(ac, this.config, source, heatPricing) ??
+            startPriceAmps(
+              ac,
+              attemptedWithin(this.pacing, ac.deviceId, "restore", GRADE_TURN_ON_MS, now),
+              this.fanHolds[ac.deviceId]?.gentle === true,
+              this.book,
+              this.config,
+              source,
+              now,
+            ),
+        );
         // ONE shared absorption pool, the same definition the raise path spends
         // against (2026-08-05). Two rooms starting together — the ordinary
         // changeover and the ordinary collapse recovery — used to cancel their
@@ -3287,6 +3552,10 @@ export class LevelingControllerV2 {
       // restore refused only by the flicker margin ages into a bare-ceiling
       // admission. The shell owns the map; the plan reports the refusals below.
       flickerRefusedSince: (deviceId) => this.flickerRefusedSince.get(deviceId),
+      // …and when each open ramp armed and whether its restore was the probe,
+      // so a held heat start keeps its price basis.
+      rampArmedAt: (deviceId) => this.rampArm.get(deviceId)?.at,
+      rampProbe: (deviceId) => this.rampArm.get(deviceId)?.probe === true,
     });
     this.fanHolds = out.fanHolds;
 
@@ -3689,6 +3958,7 @@ export class LevelingControllerV2 {
       return {
         deviceId: device.id,
         name: device.name,
+        acMode: device.mode,
         on: device.power,
         managed,
         shed: this.shedIds.has(device.id),
@@ -3824,6 +4094,12 @@ export class LevelingControllerV2 {
     /** The views this plan was built from — the pre-command fan/level picture. */
     acs: AcView[],
   ): Promise<void> {
+    // Captured before the first await (recheck 2, 2026-11-30): the source
+    // session this batch is sent in, and each room's confirmed level before its
+    // send. The heat learning clock below is stamped only in that session, and
+    // only by a rise over that level.
+    const session = this.sourceSession;
+    const preSendLevels = new Map(out.commands.map((c) => [c.deviceId, this.recon[c.deviceId]?.confirmedLevel]));
     if (out.commands.length === 0) {
       await this.journalBlocked(out, view, mode, now);
       return;
@@ -4018,7 +4294,7 @@ export class LevelingControllerV2 {
             // First send of a run nobody has answered yet — the clock the
             // entry-collapse evidence reads (see `unansweredSince`).
             if (!this.unansweredSince.has(cmd.deviceId)) this.unansweredSince.set(cmd.deviceId, now);
-            this.armJumpDebit(cmd.deviceId, cmd.level, view, now);
+            this.armJumpDebit(cmd.deviceId, cmd.level, view, now, acs.find((a) => a.deviceId === cmd.deviceId)?.acMode);
             if (noted.marked) {
               log.warn(`[leveler2] ${name}: firmware never confirmed L${cmd.level} after ${4} sends — marked unreachable, falling back to L${noted.fallback}`);
             }
@@ -4081,7 +4357,13 @@ export class LevelingControllerV2 {
               this.deps.onLevelerFanCommand(cmd.deviceId, cmd.fan);
               await this.persistFanHold(cmd.deviceId);
             }
-            this.rearmRamp([cmd.deviceId]);
+            // The price basis this restore was admitted on rides with its ramp
+            // (`rampArm`): the hold of the PLAN that issued it says whether it
+            // was the probe. Never the live `this.fanHolds` (recheck 4): a user
+            // fan change during the send above ends that hold before this line,
+            // the ramp recorded a plain start, and a peer was restored 30 s
+            // later on a learned 3.0 A figure (16.7 A).
+            this.rearmRamp([cmd.deviceId], { probe: out.fanHolds[cmd.deviceId]?.gentle === true });
             await this.pushNotice(
               `AC ${name} restored at gen level ${cmd.level}${cmd.fan != null ? ` (fan ${cmd.fan})` : ""}`,
               false,
@@ -4419,10 +4701,12 @@ export class LevelingControllerV2 {
     let riseEvidence = false;
     if (meterCmds.length === 1 && view.source !== "none") {
       const cmd = meterCmds[0];
+      // The mode the room was priced in when this batch was sent.
+      const acMode = acs.find((a) => a.deviceId === cmd.deviceId)?.acMode;
       if (cmd.kind === "set_level") {
         const from = this.recon[cmd.deviceId]?.confirmedLevel;
         if (from != null && from >= 1 && cmd.level > from) {
-          single = { deviceId: cmd.deviceId, transition: `level:${from}>${cmd.level}` };
+          single = { deviceId: cmd.deviceId, transition: `level:${from}>${cmd.level}`, acMode };
           // …and a lone raise OFF L1 is also the rise-side OBSERVATION (R6b):
           // how far the meter moves hints at whether anything but the fan was
           // running down there. Judged HERE, at the send, because every
@@ -4436,7 +4720,7 @@ export class LevelingControllerV2 {
           });
         }
       } else if (cmd.kind === "power_on") {
-        single = { deviceId: cmd.deviceId, transition: `on@L${cmd.level}` };
+        single = { deviceId: cmd.deviceId, transition: `on@L${cmd.level}`, acMode };
       } else if (cmd.kind === "power_off") {
         // A lone shed measures the room's true ON draw as an instant drop —
         // learn on@L{level} from it (negated) so a restore admitted on a
@@ -4454,7 +4738,7 @@ export class LevelingControllerV2 {
         const settled = ac != null && !ac.ramping && ac.startBaselineAmps == null;
         const level = this.recon[cmd.deviceId]?.confirmedLevel;
         if (settled && level != null && level >= 1) {
-          single = { deviceId: cmd.deviceId, transition: `on@L${level}`, negate: true };
+          single = { deviceId: cmd.deviceId, transition: `on@L${level}`, acMode, negate: true };
         }
       }
     }
@@ -4482,19 +4766,49 @@ export class LevelingControllerV2 {
     // "born clean" and it learned the ramp's peak-minus-trough as the room's
     // on-cost.
     const meterMoved = batchLoadDirections(meterCmds, (id) => this.recon[id]?.confirmedLevel ?? null);
+    // …and a generator HEAT level rise keeps landing for `HEAT_LEVEL_LEARN_MS`
+    // (2026-11-30): a peer's grade sent 320 s after one read the earlier room's
+    // late 3 A as its own and learned 6 A for a 3 A step. Sample eligibility
+    // only: no gate reads this clock.
     const bornContaminated =
       single != null &&
-      (now < this.lastLoadDropAt + LEARN_SETTLE_DOWN_MS || now < this.lastLoadAddAt + LEARN_SETTLE_UP_MS);
+      (now < this.lastLoadDropAt + LEARN_SETTLE_DOWN_MS || now < this.lastLoadAddAt + LEARN_SETTLE_UP_MS ||
+        (view.source === "gen" && now < this.lastHeatRiseAt + HEAT_LEVEL_LEARN_MS));
     if (meterMoved.adds) this.lastLoadAddAt = now;
     if (meterMoved.removes) this.lastLoadDropAt = now;
+    // Stamped only by a generator heat LOAD INCREASE that actually went out, in
+    // the source session it was sent in: a command the cloud refused or the
+    // batch abandoned moves nothing; a re-cap off confirmed level 0
+    // (unrestricted) is a cut, not a rise; and a batch whose sends were still in
+    // flight across a changeover (gen to grid to gen) belongs to the session
+    // that ended, whose clock the changeover already cleared (recheck 2). The
+    // rise is judged against the level confirmed BEFORE the send; an unknown one
+    // counts as a possible rise (the clock only discards samples).
+    if (
+      view.source === "gen" &&
+      this.sourceSession === session &&
+      sentCommands.some((c) => {
+        if (c.kind !== "set_level") return false;
+        const from = preSendLevels.get(c.deviceId);
+        const heat = acs.find((a) => a.deviceId === c.deviceId)?.acMode === HEAT_MODE;
+        return heat && from !== 0 && (from == null || c.level > from);
+      })
+    ) {
+      this.lastHeatRiseAt = now;
+    }
     const compareAfter = out.compareAfter || now + GRADE_FAN_MS;
+    // A generator heat level rise lands slower than the cool ramp (2026-11-30).
+    const learnRampMs =
+      single != null && single.acMode === HEAT_MODE && view.source === "gen" && single.transition.startsWith("level:")
+        ? HEAT_LEVEL_LEARN_MS
+        : AC_RAMP_MS;
     this.pendingGrades.push({
       journalId,
       compareAfter,
       // A shed's off-drop is instantaneous — the whole point of the 2026-07-27
       // off-drop learning — so it learns on the journal's schedule. Anything
       // ramp-shaped (level raise, turn-on) must wait out the compressor.
-      learnAfter: single?.negate === true ? compareAfter : Math.max(compareAfter, now + AC_RAMP_MS),
+      learnAfter: single?.negate === true ? compareAfter : Math.max(compareAfter, now + learnRampMs),
       preAmps: view.smoothedAmps,
       peakDeltaAmps: 0,
       journaled: false,
@@ -4597,20 +4911,22 @@ export class LevelingControllerV2 {
     // never depends on what the cost book happens to accept.
     else if (grade.riseEvidence) await this.noteLoneRaiseRise(grade, learnSample, now);
     if (!(learnSample > 0.2)) return;
+    // A generator heat room learns under its own `heat:` key (2026-11-30).
+    const transition = modeTransition(grade.source, grade.single.acMode, grade.single.transition);
     this.book = updateCost(
       this.book,
       grade.single.deviceId,
       grade.source,
-      grade.single.transition as never,
+      transition,
       learnSample,
       now,
     );
-    const entry = this.book[`${grade.single.deviceId}|${grade.source}|${grade.single.transition}`];
+    const entry = this.book[`${grade.single.deviceId}|${grade.source}|${transition}`];
     if (entry != null) {
-      await this.store.upsertCost(grade.single.deviceId, grade.source, grade.single.transition, entry).catch(() => undefined);
+      await this.store.upsertCost(grade.single.deviceId, grade.source, transition, entry).catch(() => undefined);
     }
     log.info(
-      `[leveler2] Learned ${grade.single.transition} ≈ ${learnSample.toFixed(1)}A for ` +
+      `[leveler2] Learned ${transition} ≈ ${learnSample.toFixed(1)}A for ` +
         `${this.deviceNames.get(grade.single.deviceId) ?? grade.single.deviceId} on ${grade.source}` +
         (grade.single.negate ? " (from shed off-drop)" : " (peak over the compressor ramp)"),
     );
@@ -4711,7 +5027,9 @@ export class LevelingControllerV2 {
     // Priced with the SAME function admission uses (max of model and learned),
     // read before this window's own sample is folded in — so the bar is what we
     // thought the step was worth when we bought it.
-    const priced = raiseJumpAmps(this.book, this.config, deviceId, grade.source, 1, to, maxLevel, now).amps;
+    const priced = raiseJumpAmps(
+      this.book, this.config, deviceId, grade.source, 1, to, maxLevel, now, grade.single.acMode,
+    ).amps;
     if (!raiseRiseSaysCompressorWasOff(riseAmps, priced)) return;
     const name = this.deviceNames.get(deviceId) ?? deviceId;
     const detail =

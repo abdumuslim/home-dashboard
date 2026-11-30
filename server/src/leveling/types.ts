@@ -388,11 +388,18 @@ export type Pressure =
   | { kind: "hold" };
 
 /** Cost-model transition keys, per device × source. */
-export type CostTransition =
+export type BaseCostTransition =
   | `level:${number}>${number}`
   | `on@L${number}`
   | `off@L${number}`
   | "fan:step";
+/**
+ * A generator HEAT-mode figure lives under its own `heat:` key (2026-11-30):
+ * a heat level step measured +5 to +8 A where the cool book said 1.5 A, so the
+ * two modes may never share a learned number. Same text column, so a row
+ * written before this change reads exactly as it did.
+ */
+export type CostTransition = BaseCostTransition | `heat:${BaseCostTransition}`;
 
 export interface LearnedCost {
   ewmaAmps: number;
@@ -413,6 +420,12 @@ export interface CostEstimate {
 export interface AcView {
   deviceId: string;
   name: string;
+  /**
+   * The TCL operating mode the shadow reports (4 = heat). Read ONLY to pick
+   * the generator heat prices (`costs.ts`, `generatorHeat`); absent prices as
+   * not heat, which is every view built before 2026-11-30.
+   */
+  acMode?: number;
   on: boolean;
   /** Master enabled AND not opted out via smart_leveling=false. */
   managed: boolean;

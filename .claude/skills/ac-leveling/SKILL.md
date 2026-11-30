@@ -2006,6 +2006,124 @@ over-limit points should be a setting):**
     (`cutShares` lives in the controller). Test: `controller.test.ts` "a human ON revokes the room's
     own unlanded cut credit".
 
+**Added 2026-11-30 (owner: heat prices only) after the 27 and 28 Nov winter gen trips:**
+83. **A generator HEAT room is priced with heat prices, everywhere a price is read, and nothing
+    else changes.** Winter: every AC on the generator runs in heat (TCL mode 4, `AcView.acMode`).
+    27 Nov 07:12 to 07:15 UTC Najat went L1 to L2 to L3 in heat; L3 was priced at the 1.5 A model
+    step and the whole-house meter rose about +6.6 A (28 Nov 12:40 Abdullah's L2 to L3, the same
+    1.5 A), so raises were admitted that tripped the 16 A breaker. `costs.ts`, gated on
+    `generatorHeat(source, mode)` (gen AND mode 4; grid is never heat):
+    (a) **Keys.** Heat figures are learned and read under `heat:` keys (`modeTransition`, same text
+    column, so old rows read as before); a grade captures the mode at the send, and a gen grade whose
+    room changes between heat and not-heat before it learns is discarded (sticky contamination in
+    the tick's device loop). (b) **Seeds.** An unlearned heat step costs at least 2.8 A for the lowest
+    step and 6.6 A for every upper step, each at least twice the room's modeled step; a multi-step
+    heat raise pays each step's own price. An unlearned heat turn-on, and the gentle probe, cost twice
+    the modeled cap at the commanded level. (c) **Learning.** A heat sample above the running figure
+    replaces it at once (fast-up); lower samples blend down by the EWMA, never below the sample; one
+    cheap grade never retires the seed, two fresh ones may lower the price to the model floor
+    (`HEAT_MIN_SAMPLES`). A generator heat LEVEL rise is learned after 480 s (`HEAT_LEVEL_LEARN_MS`,
+    learning only), and for the same 480 s an earlier generator heat level rise keeps every new
+    grade born contaminated (`lastHeatRiseAt`, sample eligibility only: a peer's rise at +320 s
+    learned 6 A for a 3 A step). (d) **Credit.** A heat cut is credited at the MODEL only (`levelCutSavings`
+    returns `modelCutAmps`: the reducer's savings and the restore's at-floors credit); a learned heat
+    figure or a seed never enters a cut credit. (e) **One figure.** Admission (`planRaise` steps,
+    restores, floor recovery), the jump debit armed after a send (`armJumpDebit`, with the mode of the
+    view the plan priced), the freshly-on projection, the hand-raise breaker check (with the mode the
+    same command set, e.g. a preset's, when the caller passes it) and the report-only lone-raise bar
+    all read the heat price through the SAME functions (`raiseJumpAmps`, `turnOnAmps`,
+    `restoreCostAmps`). A heat START is owed its start price for its whole open RAMP
+    (`heatStartOwedAmps`: `startPriceAmps`, the projection's own definition, never less than the
+    model) in the shared ramp debit (`rampDebitAmps` with `heatStartPricing`) and, for the starts it
+    already projects, in the freshly-on projection: two heat restores 30 s apart on an 8 A house used
+    to ride 17.2 A. The envelope's per-room cap (`envelopeCapAmps`) is the lower cap plus the dearest heat
+    way up (every step's price, and any learned whole jump: an 11 A learned L1 to L3 outranks 3.0 +
+    6.6 A); an unlearned 2.3/1.5 A room at L3 is 11.9 A, not 5.3 A, and level 0 is the L3 heat cap
+    plus the model's unrestricted premium (13.4 A). An ENTERING room is charged at least
+    `enteringAmps`: a restore candidate at the restore price SELECTED for it, plain or probe, in every
+    envelope check including at-floors (an old 8 A learned turn-on no longer vetoes its 4.6 A probe),
+    and the recovery admission's `floorDraw` at the heat turn-on of its floor (a generator entry
+    restarts every compressor). Every other room is `steadyDraw`, byte for byte.
+    (f) **Heat start lifetime (recheck 2).** A generator heat ramp is NEVER released early on amps
+    (`maybeReleaseRampEarly` returns for gen + the cached heat mode; `scenario.ts` the same): it lives
+    exactly as long as its timed window, `rampUntil` (240 s from the arm) plus any
+    `holdPowerEventRamps` extension, and closes there even if the room never drew its price. Nor is
+    any OTHER generator ramp released early while a heat ramp is open or awaits its closure sweep
+    (`heatRampAwaitsClosure`, from `openRamps`; recheck 3): a cool room read a heat peer's 4.6 A as
+    its own 3 A landing, released at +115 s, and its late climb rode 17.6 A. All-cool generator and
+    grid ramps release as before. That hold is asked, for a heat restart, with the heat START price
+    (`turnOnAmps` in heat for every heat room still in `powerEventRamp`; recheck 3) in place of the
+    running model: a 5 A model room on a 4 A house is 1 A over the meter, the hold never opened and
+    the 10 A debit ran out at 240 s (17.77 A). Local to the hold: cool rooms, the direct house sample
+    and the entry-collapse evidence keep the model gap. It opens only while the house is 2 A or more
+    under the start prices, and a heat room that ran through a power event with no rise to ratchet
+    can be held to the 12 minute cap. Not the
+    240 s start window (`startBaselineFor` expires it and a manual level clears it: inside a held
+    restart the price fell from 10 A to the 5 A model and the line rode 17.09 A). Whole-house ratchets
+    proved nothing per start: two 4.6 A starts each "absorbed" one shared 5 A rise and released at
+    +95 s (18.5 A), and a 2.3 A plateau before the climb to 4.6 A released one (17.2 A). NO SPEND
+    CREDIT (recheck 4): `rampDebitAmps` credits an open heat start none of the shared rise
+    (`absorbedSharesAmps` still counts it in the pool, so a cool ramp beside it gets only its own
+    share), so two 4.6 A starts on a 5 A shared rise owe a spender 9.2 A until their windows close.
+    A 3.4 A water heater under two idling starts cut the pooled debit 8.2 to 4.8 A and a third room
+    was restored (19.2 A; 14.6 A now). The freshly-on projection keeps the pooled figure, so a
+    landed start delays spenders and cuts nothing. An ON
+    seen on a stale meter opens the same ramp with no baseline: zero absorption credit, whole price.
+    The price keeps the basis the start was admitted on: `heatStartPricing` also asks
+    `restoredAtArm` (a restore attempted no earlier than 315 s before the ramp armed, from
+    `rampArm`, bounded on both sides: an attempt after the arm did not start that ramp), and the
+    owed figure is the dearer of the live and the at-arm basis, so a held probe never turns into a
+    cheaper learned plain price when the 315 s lookup expires. The PROBE flag is on the ramp record
+    (`rampArm.probe`, `PlanInput.rampProbe`: set by the restore's own `rearmRamp` from the issuing
+    plan's `out.fanHolds`, never live `this.fanHolds`, which a fan change during the send's cloud
+    await ends first (recheck 4, 16.7 A); kept by a re-arm of
+    a still-open ramp; recheck 3), not only on the fan hold, which a user fan change ends mid-ramp
+    (the debit fell from 4.6 A to a 3.0 A learned plain price). **Staggered
+    expiry** (`closedRampOverlapAmps`, applied by `settleClosedRamps` before `buildViews`, from the
+    last tick's `openRamps` records): when ramp A's window closes while B's is open, A's charged
+    price is treated as on the meter, so B gives up A's WHOLE price, capped at B's current claim.
+    No discount for the meter's rise between the two arms (recheck 3; it was once taken for A's
+    own): a 3.4 A water heater between the arms left B owing 0.7 A with 4.2 A to land (18.6 A).
+    B's baseline moves up and its ratchet and stall anchor down by that much. Generator only, and
+    only when A or B is a heat ramp. Costs, accepted: a fully absorbed heat ramp stays open, delaying
+    that room's own raises and fan restores and keeping FLOORS longer; and where A really had landed
+    before B armed, B is charged again for its own landed rise until its window closes (spenders
+    wait, and the projection can read over the limit meanwhile: fan trims and level cuts, no shed
+    while the meter is under the limit). Peers proceed when the net debit fits. (g) **Shed bar.** A shed heat room's bar classification
+    re-resolves plain AND probe against the no-bar meter (a fitting 4.6 A probe means the bar is the
+    blocker, never a swap). (h) **Learning clock.** `lastHeatRiseAt` lives for one generator source
+    session: `source_changed` clears it and bumps `sourceSession`. `executeAndJournal` captures the
+    session and each room's confirmed level BEFORE its first await, and stamps the clock only if the
+    session still matches and a SENT generator heat `set_level` rose over that pre-send level (an
+    unknown pre-send level counts as a possible rise); a re-cap off confirmed L0, a refused command
+    and a skipped one never stamp. Only generator grades read it. (i) **Preset.** The route asks
+    `checkUserGenLevel` (no side effect) BEFORE publishing, and it answers for a GENERATOR HEAT level
+    only (the preset's mode, else the cached one), and refuses only an actual INCREASE over the
+    confirmed level (recheck 3: the level already confirmed was refused at 15.945 A and its save
+    skipped): cool on gen and heat on grid are published and saved exactly as base (the hand-raise
+    check after publishing may still refuse, and the route discards that, as before). A capped
+    preset does NOT call `onUserGenLevel` (recheck 3): the fallback level is the leveler's, and
+    reporting it as a user level pinned `manualTarget` there. A refused heat level is a device
+    command only: the profile goes out
+    with just `generator_mode` capped (supersession answers 409 as before), the answer is
+    `reverted: true, level, updated: 0`, and nothing is written to `automations` (no invalidation),
+    so the user's saved level and preset slots stand. No client change.
+    **Deferred, deliberately not built:** pacing a room's next step until the previous one
+    lands, start commitments or quotes carried from plan to booking, re-pricing an in-flight step on a
+    mode change, and the 1 s readings while over the limit. `scenario.ts` mirrors `acMode`
+    (`SimAcSetup.acMode`) into the views, the projection, the settle-exit ramp debit and the jump
+    debit, and mirrors the closure sweep, the heat-priced hold, the mixed early-release guard and the
+    ramp's probe flag. Tests:
+    `costs.test.ts` "generator heat prices"; `raise.test.ts` "generator heat prices in the planner"
+    and "generator heat start ramps (recheck 2)"; `controller.test.ts` "generator heat prices";
+    `scenarios.test.ts` "27 Nov 2026 winter gen trip" (incl. "recheck 2": the 18.5 A overlap, the
+    staggered expiry, the 17.09 A power event; "recheck 3": the slow restart on a 4 A house, the
+    mixed heat and cool pair, the house step between two starts; "recheck 4": the 19.20 A house
+    step, with `controller.test.ts` "recheck 4 P1" for the fan change inside the restore send);
+    `preset-heat-route.test.ts`;
+    `heat-differential.test.ts` (seeded cool generator and grid cases, digests frozen from base
+    6cc9aa2: cool generator and grid decisions byte-identical).
+
 ⚠️ **`scenario.ts` mirrors the shell's projection and start-window bookkeeping** — and since
 2026-07-31 also the **house-load sampling, the fan debit, calm-on-fan-restore, and the partial bucket
 refill**. The harness must MEASURE the non-AC split off the simulated meter, never be handed the sim's
