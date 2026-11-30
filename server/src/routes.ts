@@ -75,7 +75,13 @@ export interface AcLevelingHandlers {
   onUserPowerOn(deviceId: string): Promise<void>;
   /** Records direct user intent even for ACs outside the ESP controller. */
   noteUserGenLevel?(deviceId: string, level: number): void;
-  onUserGenLevel(deviceId: string, level: number): Promise<{ reverted: boolean; level: number }>;
+  /** `mode`: the TCL mode the same command set (a preset), so the generator price check reads it. */
+  onUserGenLevel(deviceId: string, level: number, mode?: number): Promise<{ reverted: boolean; level: number }>;
+  /**
+   * The same verdict `onUserGenLevel` would give, with no side effect, asked
+   * BEFORE a preset is published (undefined: no acting controller to ask).
+   */
+  checkUserGenLevel?(deviceId: string, level: number, mode?: number): { reverted: boolean; level: number } | undefined;
   /** v2 controller extras (absent while only v1 is wired). */
   updateV2Config?(cfg: Record<string, unknown>): Promise<unknown>;
   getJournal?(hours: number): Promise<unknown[]>;
@@ -2220,8 +2226,21 @@ export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: ()
       cloud.cancelOffWhenOnline?.(deviceId, "cancelled by verified preset");
       await cloud.ensureDeviceCachePopulated();
       if (!current()) return superseded();
-      const action = cloud.sanitizeAcAction(deviceId, presetDataToAcAction(presetData));
-      if (!action) { res.status(404).json({ error: `Unknown AC device: ${deviceId}` }); return; }
+      const sanitized = cloud.sanitizeAcAction(deviceId, presetDataToAcAction(presetData));
+      if (!sanitized) { res.status(404).json({ error: `Unknown AC device: ${deviceId}` }); return; }
+      // A preset can switch a room to HEAT and send a level in one profile. The
+      // leveler's hand-raise check prices that level in the preset's own mode,
+      // and its answer is enforced BEFORE publishing (2026-11-30): a level it
+      // would revert is never sent; the device gets the level it allows, and
+      // the answer says so like the manual-level path's does. Generator heat
+      // only (the leveler answers "allowed" for anything else, which keeps
+      // base behaviour). The cap is the device command alone: nothing below
+      // rewrites a saved automation or preset slot to the capped level.
+      const levelCheck = sanitized.generator_mode != null && isAcLevelingEligible(deviceId)
+        ? acLeveling?.checkUserGenLevel?.(deviceId, sanitized.generator_mode, sanitized.mode)
+        : undefined;
+      const capped = levelCheck?.reverted === true;
+      const action = capped ? { ...sanitized, generator_mode: levelCheck.level } : sanitized;
 
       // Leave a managed room's generator cap in the controller's hands. This
       // must precede both the verified publish and the automation write.
@@ -2233,16 +2252,32 @@ export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: ()
       auditAcControl(req, deviceId, "apply_preset", { slot, action });
       const delivery = await cloud.executeAcActionVerified(deviceId, action, current);
       if (delivery === "superseded" || !current()) return superseded();
-      if (action.generator_mode != null) {
+      // A capped level is the leveler's own fallback, not a level the user
+      // chose: reporting it as one pinned the room there (`manualTarget`), so
+      // the user-level hook is skipped for it (recheck 3, 2026-11-30).
+      if (action.generator_mode != null && !capped) {
         const eligible = isAcLevelingEligible(deviceId);
         if (!eligible) acLeveling?.noteUserGenLevel?.(deviceId, action.generator_mode);
-        else await acLeveling?.onUserGenLevel(deviceId, action.generator_mode);
+        else await acLeveling?.onUserGenLevel(deviceId, action.generator_mode, action.mode);
         if (!current()) return superseded();
       }
       if (action.fan_speed === 0) acManualOffLocks?.onUserFanAuto?.(deviceId);
       else if (action.fan_speed != null || action.turbo != null) acManualOffLocks?.onUserFanChange?.(deviceId);
       if (action.vertical_swing != null) acManualOffLocks?.onUserSwingChange?.(deviceId);
 
+      if (capped) {
+        // Capped by the heat-price check: the saved automations keep the
+        // user's requested level, so nothing is written and nothing invalidated.
+        res.json({
+          ok: true,
+          updated: 0,
+          action,
+          reverted: true,
+          level: levelCheck.level,
+          ...(await offWhenOnlineCancelSaved(cloud, deviceId)),
+        });
+        return;
+      }
       const actionOn = JSON.stringify({ power: 1, ...action, _preset_slot: slot });
       const result = await pool.query(
         `UPDATE automations SET action_on = $1::jsonb

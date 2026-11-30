@@ -12,15 +12,22 @@ import type { AcView, Command, Decision, MeterView, Mode, Plan, Severity } from 
 import type { LevelingConfigV2 } from "./config.js";
 import { effectiveLimit } from "./config.js";
 import type { CostBook } from "./costs.js";
-import { commandedCutAmpsOf, modelFor, steadyDraw } from "./costs.js";
+import { commandedCutAmpsOf, envelopeCapAmps, turnOnAmps } from "./costs.js";
 import { assessPressure } from "./pressure.js";
 import { CREDIT_LANDING_GRACE_MS, cutTrendOf } from "./sensing.js";
 import { planReduction, SHED_NEED_GAP_C } from "./reduce.js";
-import { invariantCorrections, planGridFullStart, planRaise, rampDebitAmps, type SwapDecision } from "./raise.js";
+import {
+  invariantCorrections,
+  planGridFullStart,
+  planRaise,
+  rampDebitAmps,
+  type HeatStartPricing,
+  type SwapDecision,
+} from "./raise.js";
 import { noteEscalation, planFanRestore, recordFanCut, recordGentleRestoreHold, type FanHolds } from "./fan-trim.js";
 import { floorOf } from "./needs.js";
 import { planIdleDemotes } from "./demote.js";
-import type { PacingState } from "./pacing.js";
+import { attemptedWithin, type PacingState } from "./pacing.js";
 
 /** Outcome-grading delays: when the batch's meter effect is judged. */
 export const GRADE_LEVEL_MS = 45_000;
@@ -96,6 +103,20 @@ export interface PlanInput {
    * to `RaiseInput.flickerRefusedSince`; defaults to "nothing refused".
    */
   flickerRefusedSince?: (deviceId: string) => number | undefined;
+  /**
+   * When each room's open compressor ramp armed (the shell's `rearmRamp`), so a
+   * generator heat start keeps the price basis it started on for as long as its
+   * ramp stays open (`heatStartPricing`, recheck 2 2026-11-30). Defaults to
+   * "unknown": the projection's own restore lookup alone.
+   */
+  rampArmedAt?: (deviceId: string) => number | undefined;
+  /**
+   * The restore that opened each room's ramp shipped at the PROBE price: the
+   * flag the shell keeps on the ramp itself for its whole life (recheck 3
+   * 2026-11-30), because the fan hold that also carries it can end first.
+   * Defaults to "not known": the hold's own gentle flag alone.
+   */
+  rampProbe?: (deviceId: string) => boolean;
 }
 
 export interface PlanOutput extends Plan {
@@ -149,6 +170,41 @@ function emptyPlan(input: PlanInput, reason: string, decisions: Decision[] = [])
     fanHolds: input.fanHolds,
     attempts: [],
     fanOnly: false,
+  };
+}
+
+/**
+ * How the heat start ramp debit learns which price a start was admitted at:
+ * the shell's freshly-on projection's own tests (a restore of ours inside its
+ * turn-on grade window, and its gentle flag), so the debit, the projection and
+ * admission read one figure (`startPriceAmps`, 2026-11-30). The shell's
+ * settle-exit check and projection pass the same.
+ *
+ * `rampArmedAt` anchors the restore lookup to the ramp as well (recheck 2): a
+ * restore attempted no earlier than `GRADE_TURN_ON_MS` before the ramp armed
+ * started it, however long a power-event hold keeps that ramp open. Bounded on
+ * BOTH sides of the arm (recheck 3): an attempt made after the arm did not
+ * start that ramp. Absent, only the projection's own window applies.
+ *
+ * `rampProbe` is the probe flag as the ramp itself carries it (recheck 3). The
+ * fan hold's gentle flag says the same while that hold lives, but a user fan
+ * change ends the hold mid-ramp, and the debit then fell from the 4.6 A probe
+ * to a 3.0 A learned plain price. Either one keeps the probe basis.
+ */
+export function heatStartPricing(
+  input: Pick<PlanInput, "book" | "now" | "pacing" | "fanHolds" | "rampArmedAt" | "rampProbe">,
+): HeatStartPricing {
+  return {
+    book: input.book,
+    now: input.now,
+    restoredByUs: (id) => attemptedWithin(input.pacing, id, "restore", GRADE_TURN_ON_MS, input.now),
+    restoredAtArm: (id) => {
+      const armedAt = input.rampArmedAt?.(id);
+      if (armedAt == null) return attemptedWithin(input.pacing, id, "restore", GRADE_TURN_ON_MS, input.now);
+      const attemptAt = input.pacing.perAc[id]?.restore?.lastAttemptAt ?? 0;
+      return attemptAt > 0 && attemptAt <= armedAt && armedAt - attemptAt <= GRADE_TURN_ON_MS;
+    },
+    gentle: (id) => input.fanHolds[id]?.gentle === true || input.rampProbe?.(id) === true,
   };
 }
 
@@ -553,8 +609,25 @@ export function plan(input: PlanInput): PlanOutput {
     const shedForFit: string[] = [];
     if (input.recoveryAdmission === true && source === "gen") {
       const ceiling = limit - config.marginAmps;
+      // The envelope's per-room cap model (2026-11-30). A generator entry
+      // restarts every compressor, so a generator HEAT room ENTERS at its floor:
+      // charged its heat step prices and at least its heat turn-on price there
+      // (twice the cap until learned). Every other room is the plain cap model,
+      // as before.
       const floorDraw = (a: AcView): number =>
-        steadyDraw(floorOf(a), a.maxLevel, modelFor(config, a.deviceId, source));
+        envelopeCapAmps(
+          {
+            deviceId: a.deviceId,
+            level: floorOf(a),
+            maxLevel: a.maxLevel,
+            acMode: a.acMode,
+            enteringAmps: turnOnAmps(book, config, a.deviceId, source, floorOf(a), a.maxLevel, now, a.acMode).amps,
+          },
+          config,
+          source,
+          book,
+          now,
+        );
       // A user-pinned room is admitted before the budget is spent at all: being
       // switched off is worse than any level (invariant 25), and a pin is the
       // clearest statement there is that this room is wanted. If the pinned set
@@ -739,7 +812,9 @@ export function plan(input: PlanInput): PlanOutput {
     // ramp there would fight the entry policy on the roomy source. On gen the
     // budget is ~15A against ~8A of non-AC load — there is nothing to spare for
     // load the meter has not caught up with (2026-07-26 trip #1).
-    const rampDebit = source === "gen" ? rampDebitAmps(onManaged, meter.smoothedAmps, config, source) : 0;
+    const rampDebit = source === "gen"
+      ? rampDebitAmps(onManaged, meter.smoothedAmps, config, source, heatStartPricing(input))
+      : 0;
     const raisePlan = planRaise({
       acs,
       headroomAmps: pressure.headroomAmps,

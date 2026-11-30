@@ -14,7 +14,9 @@
 // Pure module: the CostBook is a plain immutable record; store.ts persists it
 // (table ac_leveling_costs) so learning survives deploys and config saves.
 
-import type { AcView, Command, CostEstimate, CostTransition, LearnedCost, PowerSource } from "./types.js";
+import type {
+  AcView, BaseCostTransition, Command, CostEstimate, CostTransition, LearnedCost, PowerSource,
+} from "./types.js";
 import type { AcAmpModel, LevelingConfigV2 } from "./config.js";
 
 /** EWMA weight of a new observation. */
@@ -32,6 +34,66 @@ export function costKey(deviceId: string, source: PowerSource, transition: CostT
   return `${deviceId}|${source}|${transition}`;
 }
 
+// ---- Generator HEAT prices (2026-11-30, owner: heat prices only) ----
+//
+// Winter: every AC on the generator runs in HEAT (TCL mode 4), and the leveler
+// priced heat steps with the cool book. 27 Nov 07:12 to 07:15 UTC Najat went
+// L1 to L2 to L3: the L1 to L2 rise was about +2.8 A, and L3, priced at the
+// 1.5 A model step, rose about +6.6 A on the whole-house meter. 28 Nov 12:40
+// Abdullah's L2 to L3 was again priced at 1.5 A. Raises admitted that way
+// tripped the 16 A breaker. So a generator heat room is priced from its own
+// `heat:` keys and, until those are learned, from these conservative seeds.
+// Cool and grid pricing are untouched.
+
+/** TCL operating mode 4: heat. */
+export const HEAT_MODE = 4;
+/** Unlearned heat price of the lowest step (L1 to L2), 27 Nov. */
+export const HEAT_FIRST_STEP_AMPS = 2.8;
+/** Unlearned heat price of every upper step (L2 to L3 and above), 27 Nov. */
+export const HEAT_UPPER_STEP_AMPS = 6.6;
+/** An unlearned heat step costs at least this times the room's modeled step; a turn-on this times its modeled cap. */
+export const HEAT_MODEL_FACTOR = 2;
+/** Fresh heat samples it takes before a learned figure may price BELOW the seed. */
+export const HEAT_MIN_SAMPLES = 2;
+
+/** Is this a generator room in heat mode? The only case the heat prices apply to. */
+export function generatorHeat(source: PowerSource, mode: number | undefined): boolean {
+  return source === "gen" && mode === HEAT_MODE;
+}
+
+/** The book key a transition is learned under: `heat:` for a generator heat room, else the plain key. */
+export function modeTransition(
+  source: PowerSource,
+  mode: number | undefined,
+  transition: BaseCostTransition,
+): CostTransition {
+  return generatorHeat(source, mode) ? `heat:${transition}` : transition;
+}
+
+/**
+ * A heat price: the learned `heat:` figure once it is trusted, else the seed,
+ * never below the model `floor`. A learned figure is trusted when it is at or
+ * above the seed (it can only raise the price), or once `HEAT_MIN_SAMPLES`
+ * fresh samples agree on less: one cheap grade never retires the seed, two may
+ * lower the price as far as the model.
+ */
+function heatPrice(
+  book: CostBook,
+  deviceId: string,
+  transition: BaseCostTransition,
+  now: number,
+  floor: number,
+  seed: number,
+): CostEstimate {
+  const key = modeTransition("gen", HEAT_MODE, transition);
+  const learned = learnedFor(book, deviceId, "gen", key, now);
+  const samples = book[costKey(deviceId, "gen", key)]?.samples ?? 0;
+  if (learned != null && (learned >= seed || samples >= HEAT_MIN_SAMPLES)) {
+    return { amps: Math.max(floor, learned), confidence: "learned" };
+  }
+  return { amps: Math.max(floor, seed), confidence: "seed" };
+}
+
 /** Fold one graded observation into the book (immutable). */
 export function updateCost(
   book: CostBook,
@@ -44,7 +106,13 @@ export function updateCost(
   const key = costKey(deviceId, source, transition);
   const prev = book[key];
   const fresh = prev != null && now - prev.updatedAt < LEARNED_STALE_MS;
-  const ewmaAmps = fresh ? prev.ewmaAmps + EWMA_ALPHA * (observedAmps - prev.ewmaAmps) : observedAmps;
+  // A heat figure corrects UPWARD at once: a heat sample above the running
+  // figure replaces it, so a sample at or above the price can never average the
+  // price down (4 A then 8 A would blend to 5.4 A and retire a 6.6 A seed).
+  // Lower samples blend down as usual, and a blend never falls below the
+  // sample itself. Cool keys keep the plain EWMA.
+  const fastUp = fresh && transition.startsWith("heat:") && observedAmps > prev.ewmaAmps;
+  const ewmaAmps = fresh && !fastUp ? prev.ewmaAmps + EWMA_ALPHA * (observedAmps - prev.ewmaAmps) : observedAmps;
   const samples = fresh ? prev.samples + 1 : 1;
   return { ...book, [key]: { ewmaAmps, samples, updatedAt: now } };
 }
@@ -89,9 +157,12 @@ export function raiseJumpAmps(
   to: number,
   maxLevel: number,
   now: number,
+  /** The room's TCL mode; generator heat (4) is priced by `heatJumpAmps`. */
+  mode?: number,
 ): CostEstimate {
   const model = modelFor(config, deviceId, source);
   const modelDelta = Math.max(0, steadyDraw(to, maxLevel, model) - steadyDraw(Math.max(1, from), maxLevel, model));
+  if (generatorHeat(source, mode) && to > from) return heatJumpAmps(book, model, deviceId, from, to, now, modelDelta);
   const learned = learnedFor(book, deviceId, source, `level:${from}>${to}`, now);
   // A learned single-step jump also gates multi-step targets: charge per step.
   const perStep = learnedFor(book, deviceId, source, `level:${from}>${from + 1}`, now);
@@ -103,6 +174,36 @@ export function raiseJumpAmps(
   return { amps: modelDelta, confidence: learnedTotal != null ? "learned" : "seed" };
 }
 
+/** Unlearned heat price of the one step `level → level + 1`. */
+function heatStepSeed(model: AcAmpModel, level: number): number {
+  return Math.max(HEAT_MODEL_FACTOR * model.stepAmps, level <= 1 ? HEAT_FIRST_STEP_AMPS : HEAT_UPPER_STEP_AMPS);
+}
+
+/**
+ * A generator heat raise `from → to` (`to > from`). One step is its own
+ * `heat:level:` figure or seed. Several steps (a warm restore) are priced by a
+ * learned figure for the whole move if there is a trusted one, else by the
+ * sum of every step's own heat price: each unmeasured step pays its seed.
+ */
+function heatJumpAmps(
+  book: CostBook,
+  model: AcAmpModel,
+  deviceId: string,
+  from: number,
+  to: number,
+  now: number,
+  modelDelta: number,
+): CostEstimate {
+  const lo = Math.max(1, from);
+  if (to <= lo) return { amps: modelDelta, confidence: "seed" };
+  if (to === lo + 1) return heatPrice(book, deviceId, `level:${lo}>${to}`, now, modelDelta, heatStepSeed(model, lo));
+  let perStep = 0;
+  for (let level = lo; level < to; level++) {
+    perStep += heatPrice(book, deviceId, `level:${level}>${level + 1}`, now, model.stepAmps, heatStepSeed(model, level)).amps;
+  }
+  return heatPrice(book, deviceId, `level:${lo}>${to}`, now, modelDelta, perStep);
+}
+
 /** Amps to charge for turning an OFF AC on at `level` (restore admission). */
 export function turnOnAmps(
   book: CostBook,
@@ -112,9 +213,14 @@ export function turnOnAmps(
   level: number,
   maxLevel: number,
   now: number,
+  /** The room's TCL mode; an unlearned generator heat turn-on costs twice its modeled cap. */
+  mode?: number,
 ): CostEstimate {
   const model = modelFor(config, deviceId, source);
   const modelDraw = steadyDraw(level, maxLevel, model);
+  if (generatorHeat(source, mode)) {
+    return heatPrice(book, deviceId, `on@L${level}`, now, modelDraw, HEAT_MODEL_FACTOR * modelDraw);
+  }
   const learned = learnedFor(book, deviceId, source, `on@L${level}`, now);
   if (learned != null && learned > modelDraw) return { amps: learned, confidence: "learned" };
   return { amps: modelDraw, confidence: learned != null ? "learned" : "seed" };
@@ -156,10 +262,13 @@ export function restoreCostAmps(
   maxLevel: number,
   now: number,
   opts: { gentle: boolean },
+  /** The room's TCL mode: a generator heat probe costs twice the modeled cap, like an unlearned heat turn-on. */
+  mode?: number,
 ): CostEstimate {
-  if (!opts.gentle) return turnOnAmps(book, config, deviceId, source, level, maxLevel, now);
+  if (!opts.gentle) return turnOnAmps(book, config, deviceId, source, level, maxLevel, now, mode);
+  const modelDraw = steadyDraw(level, maxLevel, modelFor(config, deviceId, source));
   return {
-    amps: steadyDraw(level, maxLevel, modelFor(config, deviceId, source)),
+    amps: generatorHeat(source, mode) ? HEAT_MODEL_FACTOR * modelDraw : modelDraw,
     confidence: "seed",
   };
 }
@@ -178,8 +287,73 @@ export function levelCutSavings(
   to: number,
   maxLevel: number,
   now: number,
+  mode?: number,
 ): number {
+  // A generator HEAT cut is credited at the MODEL alone. The learned heat
+  // figure is a deliberate spending worst case (fast-up, see `updateCost`) and
+  // the seed is a price nobody measured: either one would over-credit the cut,
+  // which shrinks the next deficit the reducer sees.
+  if (generatorHeat(source, mode)) return modelCutAmps(config, deviceId, source, from, to, maxLevel);
   return raiseJumpAmps(book, config, deviceId, source, to, from, maxLevel, now).amps;
+}
+
+/** One room of a commanded end-state, as the physics envelope prices it. */
+export interface EnvelopeEntry {
+  deviceId: string;
+  /** The level it is priced at (0 = unrestricted, one step above the top). */
+  level: number;
+  maxLevel: number;
+  /** TCL mode: a generator heat room is priced with the heat step prices. */
+  acMode?: number;
+  /**
+   * It ENTERS the end-state (a restore candidate, a room restarting on
+   * generator entry): a generator heat room is charged at least this, the
+   * price admission selected for it (the plain heat turn-on, or the probe).
+   */
+  enteringAmps?: number;
+}
+
+/**
+ * Worst-case draw of one room at its commanded level: the physics envelope's
+ * per-room cap model.
+ *
+ * Every room but a generator HEAT room is the plain cap model (`steadyDraw`),
+ * byte for byte. A generator heat room is its lower (L1) cap plus the heat
+ * price of reaching its level, read through `raiseJumpAmps`, the same function
+ * admission and the jump debit read: the most expensive way there, so the sum
+ * of the single steps and any learned whole jump (an 11 A learned L1 to L3
+ * outranks 3.0 + 6.6 A of steps) both bound it. With an empty book a 2.3/1.5 A
+ * room at L3 is 2.3 + 3.0 + 6.6 = 11.9 A, not the 5.3 A cap model. Level 0
+ * (unrestricted) is the top level's heat cap plus the model's own premium for
+ * unrestricted draw, as `steadyDraw` prices it (13.4 A for that room). An
+ * entering heat room is charged at least `enteringAmps`. Never below the cap
+ * model either way.
+ */
+export function envelopeCapAmps(
+  entry: EnvelopeEntry,
+  config: LevelingConfigV2,
+  source: PowerSource,
+  book: CostBook,
+  now: number,
+): number {
+  const model = modelFor(config, entry.deviceId, source);
+  const modelCap = steadyDraw(entry.level, entry.maxLevel, model);
+  if (!generatorHeat(source, entry.acMode)) return modelCap;
+  const top = entry.level <= 0 ? entry.maxLevel : Math.min(entry.level, entry.maxLevel);
+  // caps[l]: the dearest way to reach level l, over every learned or seeded jump into it.
+  const caps = [0, model.baseAmps];
+  for (let level = 2; level <= top; level++) {
+    let cap = 0;
+    for (let from = 1; from < level; from++) {
+      const jump = raiseJumpAmps(book, config, entry.deviceId, source, from, level, entry.maxLevel, now, entry.acMode);
+      cap = Math.max(cap, caps[from] + jump.amps);
+    }
+    caps.push(cap);
+  }
+  const unrestricted = entry.level <= 0 ? modelCap - steadyDraw(entry.maxLevel, entry.maxLevel, model) : 0;
+  let cap = Math.max(modelCap, caps[top] + unrestricted);
+  if (entry.enteringAmps != null) cap = Math.max(cap, entry.enteringAmps);
+  return cap;
 }
 
 /**

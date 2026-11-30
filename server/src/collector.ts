@@ -2702,10 +2702,21 @@ export class Collector {
     this.lastUserGenChangeAt.set(deviceId, Date.now());
   }
 
-  onUserAcGenLevel(deviceId: string, level: number): Promise<{ reverted: boolean; level: number }> {
+  onUserAcGenLevel(deviceId: string, level: number, mode?: number): Promise<{ reverted: boolean; level: number }> {
     this.noteUserAcGenLevel(deviceId);
     if (!isAcLevelingEligible(deviceId)) return Promise.resolve({ reverted: false, level });
-    return this.leveling().onUserGenLevel(deviceId, level);
+    return this.leveling().onUserGenLevel(deviceId, level, mode);
+  }
+
+  /**
+   * The acting leveler's verdict on a gen level a preset is about to publish,
+   * with no side effect (2026-11-30); undefined when it is not leveler-managed
+   * or the acting controller has no such check (v1).
+   */
+  checkUserAcGenLevel(deviceId: string, level: number, mode?: number): { reverted: boolean; level: number } | undefined {
+    if (!isAcLevelingEligible(deviceId)) return undefined;
+    const leveler = this.leveling();
+    return leveler === this.acLeveler2 ? this.acLeveler2.checkUserGenLevel(deviceId, level, mode) : undefined;
   }
 
   /** A manual gen-level change is still "active" (suppresses range re-enforcement). */

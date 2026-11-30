@@ -12,7 +12,18 @@
 
 import type { AcView, Command, CostEstimate, Decision, PowerSource } from "./types.js";
 import type { CostBook } from "./costs.js";
-import { levelCutSavings, modelCutAmps, modelFor, raiseJumpAmps, restoreCostAmps, steadyDraw } from "./costs.js";
+import {
+  envelopeCapAmps,
+  levelCutSavings,
+  modelCutAmps,
+  modelFor,
+  raiseJumpAmps,
+  generatorHeat,
+  restoreCostAmps,
+  steadyDraw,
+  turnOnAmps,
+  type EnvelopeEntry,
+} from "./costs.js";
 import type { LevelingConfigV2 } from "./config.js";
 import { rampCommittedAmps } from "./dead-window.js";
 import { ceilCapOf, ceilOf, floorOf, isNonCooling, worstCaseLevel } from "./needs.js";
@@ -44,16 +55,20 @@ import {
  * refusing a restore strands a room off entirely, which the user has ranked
  * worse than riding near the limit, and the restore path already has a
  * meter-anchored gate that includes the house load by definition.
+ *
+ * Each room is priced by `envelopeCapAmps`: the plain cap model, except a
+ * generator HEAT room, which is charged its heat step prices (and, entering,
+ * its heat turn-on price) so the envelope and admission see one figure
+ * (2026-11-30). `book`/`now` only matter for such a room.
  */
 export function envelopeTotalAmps(
-  entries: Array<{ deviceId: string; level: number; maxLevel: number }>,
+  entries: EnvelopeEntry[],
   config: LevelingConfigV2,
   source: Exclude<PowerSource, "none">,
+  book: CostBook = {},
+  now = 0,
 ): number {
-  return entries.reduce(
-    (sum, e) => sum + steadyDraw(e.level, e.maxLevel, modelFor(config, e.deviceId, source)),
-    0,
-  );
+  return entries.reduce((sum, e) => sum + envelopeCapAmps(e, config, source, book, now), 0);
 }
 
 /** One ramping commitment, as the absorption pool needs to see it. */
@@ -122,6 +137,138 @@ export function absorbedSharesAmps(
 }
 
 /**
+ * The price of a room's START, exactly as the shell's freshly-on projection
+ * charges it: a restore WE admitted at the price it was admitted at (its floor,
+ * gentle flag included), any other turn-on at the turn-on price of the level the
+ * firmware may be at. Mode-aware, so a generator heat start is its heat price.
+ * ONE definition for the projection (controller.ts, scenario.ts) and the heat
+ * start ramp debit (`rampDebitAmps`), 2026-11-30.
+ */
+export function startPriceAmps(
+  ac: AcView,
+  restoredByUs: boolean,
+  gentle: boolean,
+  book: CostBook,
+  config: LevelingConfigV2,
+  source: Exclude<PowerSource, "none">,
+  now: number,
+): number {
+  return restoredByUs
+    ? restoreCostAmps(book, config, ac.deviceId, source, floorOf(ac), ac.maxLevel, now, { gentle }, ac.acMode).amps
+    : turnOnAmps(book, config, ac.deviceId, source, ac.envelopeLevel, ac.maxLevel, now, ac.acMode).amps;
+}
+
+/** What `rampDebitAmps` needs to price a generator heat start like the projection does. */
+export interface HeatStartPricing {
+  book: CostBook;
+  now: number;
+  /** A restore of ours is still inside its turn-on grade window (the projection's own test). */
+  restoredByUs: (deviceId: string) => boolean;
+  /**
+   * A restore of ours started THIS ramp: attempted no earlier than that window
+   * before the ramp armed. A ramp held open by a power event outlives the
+   * projection's lookup, and its start keeps the basis it was admitted on.
+   */
+  restoredAtArm: (deviceId: string) => boolean;
+  /** That restore shipped at the gentle probe price (the fan hold's flag, or the ramp's own). */
+  gentle: (deviceId: string) => boolean;
+}
+
+/**
+ * What a generator HEAT start owes while its ramp is open (recheck 2,
+ * 2026-11-30), or null for any other room. The lifetime is the ramp window
+ * itself (`AcView.ramping`: `AC_RAMP_MS` from the arm, plus any power-event
+ * hold), never the 240 s start window, which a manual level clears and which
+ * expired inside a held restart (17.09 A on a 16 A line). The price is the
+ * start's (`startPriceAmps`, the figure admission and the freshly-on
+ * projection read), never below the model, and never cheaper than the basis
+ * the ramp started on: a held probe stays the probe after the 315 s restore
+ * lookup expires, whatever a learned plain figure says by then. An ON seen on
+ * a stale meter opens the same ramp with no baseline, so it owes the whole
+ * price with zero absorption credit.
+ */
+export function heatStartOwedAmps(
+  ac: AcView,
+  config: LevelingConfigV2,
+  source: Exclude<PowerSource, "none">,
+  heat: HeatStartPricing,
+): number | null {
+  if (!ac.ramping || !generatorHeat(source, ac.acMode)) return null;
+  const priced = (restored: boolean): number =>
+    startPriceAmps(ac, restored, heat.gentle(ac.deviceId), heat.book, config, source, heat.now);
+  const live = heat.restoredByUs(ac.deviceId);
+  const atArm = heat.restoredAtArm(ac.deviceId);
+  return Math.max(rampCommittedAmps(ac, config, source), priced(live), atArm === live ? 0 : priced(atArm));
+}
+
+/**
+ * One open ramp as the shell remembers it from its last tick, so the price it
+ * accounted for is known when its window closes (`closedRampOverlapAmps`).
+ */
+export interface OpenRampRecord {
+  /** What the ramp was charged: its heat start price, else the model. */
+  committedAmps: number;
+  /** A generator heat room: the staggered-expiry rule applies when either side is one. */
+  heat: boolean;
+}
+
+/**
+ * The open ramps of this tick (live, ramping), as `OpenRampRecord`s. The
+ * committed figure is exactly `rampDebitAmps`'s.
+ */
+export function openRampRecords(
+  acs: AcView[],
+  config: LevelingConfigV2,
+  source: Exclude<PowerSource, "none">,
+  heat: HeatStartPricing,
+): Map<string, OpenRampRecord> {
+  const records = new Map<string, OpenRampRecord>();
+  for (const ac of acs) {
+    if (!ac.on || !ac.managed || ac.shed || !ac.ramping) continue;
+    records.set(ac.deviceId, {
+      committedAmps: heatStartOwedAmps(ac, config, source, heat) ?? rampCommittedAmps(ac, config, source),
+      heat: generatorHeat(source, ac.acMode),
+    });
+  }
+  return records;
+}
+
+/**
+ * STAGGERED EXPIRY (recheck 2, 2026-11-30). How much credit a still-open ramp
+ * B must give up when ramp A's window closes first.
+ *
+ * Both ramps measure the WHOLE-HOUSE rise above their own baselines, and the
+ * shared pool (`absorbedSharesAmps`) splits that rise between the ramps it can
+ * see. Once A's window closes, A is no longer in the pool, and B's own cap is
+ * the whole rise above its baseline, A's arrival included: two heat starts on
+ * one baseline, A drawing its 4.6 A and B still idling at 0.4 A, and at A's
+ * close B "absorbed" its whole 4.6 A price on A's amps. Its debit vanished, a
+ * peer was restored, and B's climb rode the line over 16 A.
+ *
+ * The rule: a closed window means its committed price is treated as on the
+ * meter (it stops being owed), so that price is ACCOUNTED FOR. B may claim
+ * only what rose beyond it: B gives up A's WHOLE price, never more than its
+ * current cap.
+ *
+ * No discount for what the meter rose between the two arms (recheck 3). That
+ * rise was once taken for A's own and subtracted from what B gives up, but
+ * nothing verifies whose it was: a 3.4 A water heater between the arms left B
+ * owing 0.7 A with 4.2 A still to land, and a raise was admitted into it
+ * (18.6 A). The price of the safe reading: where A really had landed before B
+ * armed, B is charged again for a rise that was its own until its window
+ * closes. A ramp with no baseline holds no credit to give up.
+ */
+export function closedRampOverlapAmps(
+  closed: { committedAmps: number },
+  open: { baselineAmps: number | null; ratchetAmps: number | null },
+  smoothedAmps: number,
+): number {
+  if (open.baselineAmps == null) return 0;
+  const cap = Math.max(0, smoothedAmps - open.baselineAmps, open.ratchetAmps ?? 0);
+  return Math.min(cap, Math.max(0, closed.committedAmps));
+}
+
+/**
  * Amps that ramping ACs have already COMMITTED but the meter has not absorbed
  * yet — the budget the house owes but cannot see.
  *
@@ -172,13 +319,24 @@ export function rampDebitAmps(
   smoothedAmps: number,
   config: LevelingConfigV2,
   source: Exclude<PowerSource, "none">,
+  /** Prices a generator HEAT start at its start price (2026-11-30); absent = the model for every ramp. */
+  heat?: HeatStartPricing,
 ): number {
   const live = acs.filter((ac) => ac.on && ac.managed && !ac.shed);
   const ramping = live.filter((ac) => ac.ramping);
   // The committed draw the ramp was armed against — the SAME figure the
   // early-release path checks the ratchet against (`rampCommittedAmps`), so a
   // ramp can never be charged as owed here while it is released as absorbed there.
-  const committed = ramping.map((ac) => rampCommittedAmps(ac, config, source));
+  //
+  // …except a generator HEAT ramp (2026-11-30): it owes its start price, the
+  // figure its restore was admitted at and the freshly-on projection charges
+  // (twice the cap until learned), never less than the model, for its whole
+  // timed window (no amp-based early release for it, recheck 2). Two heat
+  // restores at +20 s and +50 s on an 8 A house each cost 4.6 A; the second was
+  // admitted against the first's 2.3 A model and the line rode 17.2 A. Every
+  // other ramp is the model, as before.
+  const heatOwed = ramping.map((ac) => (heat == null ? null : heatStartOwedAmps(ac, config, source, heat)));
+  const committed = ramping.map((ac, i) => heatOwed[i] ?? rampCommittedAmps(ac, config, source));
   const absorbed = absorbedSharesAmps(
     ramping.map((ac, i) => ({
       committedAmps: committed[i],
@@ -187,7 +345,19 @@ export function rampDebitAmps(
     })),
     smoothedAmps,
   );
-  const rampOwed = committed.reduce((sum, c, i) => sum + Math.max(0, c - absorbed[i]), 0);
+  // …and an open heat start is credited NONE of the shared rise here (recheck
+  // 4, 2026-11-30): the meter cannot say whose a rise is. Two heat starts
+  // idling at 0.5 A owed 8.2 A; a 3.4 A water heater came on, the pool read it
+  // as their landing, the debit fell to 4.8 A and a third room was restored
+  // under them (19.2 A). It stays IN the pool, so a cool ramp beside it still
+  // gets only its own share, and the reducer's projection keeps the pooled
+  // figure (this is the spending side only): once the starts really land they
+  // are charged twice here until their windows close, which delays a spender
+  // and cuts nothing.
+  const rampOwed = committed.reduce(
+    (sum, c, i) => sum + Math.max(0, c - (heatOwed[i] != null ? 0 : absorbed[i])),
+    0,
+  );
   // Not starting, but a recent level raise (or fan restore) may still be
   // arriving. Charged only for a settled AC: a RAMPING one is already charged
   // its whole steady draw at its current (raised) level above, which subsumes
@@ -786,7 +956,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
   const envelopeGuard = source === "gen";
   const envelopeWith = (
     overrides: Record<string, number>,
-    extra?: { deviceId: string; level: number; maxLevel: number },
+    extra?: EnvelopeEntry,
     /** A room this batch is switching OFF — it draws nothing in the end-state. */
     excludeId?: string,
   ): number =>
@@ -805,11 +975,15 @@ export function planRaise(input: RaiseInput): RaisePlan {
             // override always wins — those are commanded end-states this batch.
             level: overrides[a.deviceId] ?? a.envelopeLevel,
             maxLevel: a.maxLevel,
+            // A generator heat room is charged its heat step prices (2026-11-30).
+            acMode: a.acMode,
           })),
         ...(extra != null ? [extra] : []),
       ],
       config,
       source,
+      book,
+      now,
     );
   /**
    * The envelope a RAISE is judged against: the AC caps plus the measured
@@ -817,7 +991,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
    */
   const raiseEnvelope = (
     overrides: Record<string, number>,
-    extra?: { deviceId: string; level: number; maxLevel: number },
+    extra?: EnvelopeEntry,
   ): number => envelopeWith(overrides, extra) + input.nonAcAmps;
 
   /**
@@ -1037,7 +1211,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
   const floorRecoveryFits = (ac: AcView): boolean => {
     const target = Math.min(ac.currentLevel + 1, floorOf(ac));
     if (envelopeGuard && raiseEnvelope({ [ac.deviceId]: target }) > envelopeCeiling) return false;
-    const step = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, target, ac.maxLevel, now);
+    const step = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, target, ac.maxLevel, now, ac.acMode);
     // The SAME budget the restore admission below is judged against, credit
     // included (2026-08-31). Two views of one house is how the ordering inverts:
     // with a freed-but-unmetered credit live, the shed room's admission could
@@ -1094,6 +1268,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
         candidate.maxLevel,
         now,
         { gentle: false },
+        candidate.acMode,
       );
       if (isSwapDonor) reservedAmps = Math.max(reservedAmps, donated.amps);
       decisions.push({
@@ -1136,6 +1311,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
       candidate.maxLevel,
       now,
       { gentle: false },
+      candidate.acMode,
     );
     const probeCost: CostEstimate = restoreCostAmps(
       book,
@@ -1146,8 +1322,19 @@ export function planRaise(input: RaiseInput): RaisePlan {
       candidate.maxLevel,
       now,
       { gentle: true },
+      candidate.acMode,
     );
-    const candidateEntry = { deviceId: candidate.deviceId, level: floor, maxLevel: candidate.maxLevel };
+    // ENTERING at `amps`: a generator heat room is charged in the envelope at
+    // least the restore price admission SELECTED for it (the plain heat
+    // turn-on, or the probe), so an old learned turn-on cannot veto its own
+    // probe (2026-11-30). Every other room prices as before, whatever `amps` is.
+    const candidateEntryAt = (amps: number): EnvelopeEntry => ({
+      deviceId: candidate.deviceId,
+      level: floor,
+      maxLevel: candidate.maxLevel,
+      acMode: candidate.acMode,
+      enteringAmps: amps,
+    });
 
     /**
      * The gated proactive shed (invariant 57) is deliberately flicker-free END
@@ -1174,7 +1361,8 @@ export function planRaise(input: RaiseInput): RaisePlan {
     // Both feasibilities up front, BEFORE any gate — the reservation decision
     // needs to know whether this room could return at all (plain, or by pulling
     // every raised peer down to its floor in the same batch).
-    const envelopePlainOk = !envelopeGuard || envelopeWith({}, candidateEntry) <= envelopeCeiling;
+    const envelopePlainOk = (amps: number): boolean =>
+      !envelopeGuard || envelopeWith({}, candidateEntryAt(amps)) <= envelopeCeiling;
     // What pulling every raised peer down to its floor would free — priced at
     // the level the METER IS BEING CHARGED FOR, not the confirmed shadow.
     //
@@ -1199,14 +1387,19 @@ export function planRaise(input: RaiseInput): RaisePlan {
       const f = floorOf(a);
       const charged = chargedLevelOf(a);
       return charged > f
-        ? sum + levelCutSavings(book, config, a.deviceId, source, charged, f, a.maxLevel, now)
+        ? sum + levelCutSavings(book, config, a.deviceId, source, charged, f, a.maxLevel, now, a.acMode)
         : sum;
     }, 0);
     const floorOverrides = Object.fromEntries(onManaged.map((a) => [a.deviceId, floorOf(a)]));
-    const envelopeFloorsOk = !envelopeGuard || envelopeWith(floorOverrides, candidateEntry) <= envelopeCeiling;
-    const fitsUnder = (amps: number, ceiling: number): { plain: boolean; atFloors: boolean } => ({
-      plain: envelopePlainOk && candidateCommitted + amps <= ceiling,
-      atFloors: envelopeFloorsOk && candidateCommitted - savingsAtFloors + amps <= ceiling,
+    const envelopeFloorsOk = (amps: number): boolean =>
+      !envelopeGuard || envelopeWith(floorOverrides, candidateEntryAt(amps)) <= envelopeCeiling;
+    const fitsUnder = (
+      amps: number,
+      ceiling: number,
+      committed: number = candidateCommitted,
+    ): { plain: boolean; atFloors: boolean } => ({
+      plain: envelopePlainOk(amps) && committed + amps <= ceiling,
+      atFloors: envelopeFloorsOk(amps) && committed - savingsAtFloors + amps <= ceiling,
     });
     // PROBE eligibility: the learned price blocks, but it may be stale-high —
     // while there is ZERO bounce evidence this source-session, try once at the
@@ -1239,12 +1432,13 @@ export function planRaise(input: RaiseInput): RaisePlan {
      */
     const resolveAt = (
       ceiling: number,
+      committed: number = candidateCommitted,
     ): { cost: CostEstimate; probe: boolean; fits: { plain: boolean; atFloors: boolean } } => {
-      const plainFits = fitsUnder(plainCost.amps, ceiling);
+      const plainFits = fitsUnder(plainCost.amps, ceiling, committed);
       if (plainFits.plain || plainFits.atFloors || !probeEligible) {
         return { cost: plainCost, probe: false, fits: plainFits };
       }
-      const probeFits = fitsUnder(probeCost.amps, ceiling);
+      const probeFits = fitsUnder(probeCost.amps, ceiling, committed);
       return probeFits.plain || probeFits.atFloors
         ? { cost: probeCost, probe: true, fits: probeFits }
         : { cost: plainCost, probe: false, fits: plainFits };
@@ -1327,9 +1521,19 @@ export function planRaise(input: RaiseInput): RaisePlan {
      * never reached; parking the whole raise phase on a supply wobble remains a
      * different bug.
      */
-    const fitsIgnoringBar =
-      (envelopePlainOk && committedAmps + bare.cost.amps <= restoreCeiling) ||
-      (envelopeFloorsOk && committedAmps - savingsAtFloors + bare.cost.amps <= restoreCeiling);
+    //
+    // A generator HEAT room asks it of BOTH its prices (recheck, 2026-11-30):
+    // the whole admission is re-resolved against the no-bar meter, so a 4.6 A
+    // probe that fits there makes the bar the blocker even when the stale 8 A
+    // plain price does not. Testing only the plain price called the bar
+    // innocent, and the trade below shut a 5 A peer off to restore at 8 A.
+    // Every other room keeps the question it always had.
+    const noBar = generatorHeat(source, candidate.acMode) ? resolveAt(restoreCeiling, committedAmps) : null;
+    const barCost = noBar?.cost ?? bare.cost;
+    const fitsIgnoringBar = noBar != null
+      ? noBar.fits.plain || noBar.fits.atFloors
+      : (envelopePlainOk(bare.cost.amps) && committedAmps + bare.cost.amps <= restoreCeiling) ||
+        (envelopeFloorsOk(bare.cost.amps) && committedAmps - savingsAtFloors + bare.cost.amps <= restoreCeiling);
     const barIsTheBlocker =
       !bare.fits.plain && !bare.fits.atFloors && bar > committedAmps && fitsIgnoringBar;
 
@@ -1348,7 +1552,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
       // `bare.cost`, with the bare ceiling in the note: this branch is the
       // flicker-free classification, so the amps it reserves and the arithmetic
       // it prints are the ones a quiet line would have used.
-      reservedAmps = Math.max(reservedAmps, bare.cost.amps);
+      reservedAmps = Math.max(reservedAmps, barCost.amps);
       // LOUD when this is a bounce cycle (2026-08-07): the bar outlives its clock
       // and the room stays reserved for the compounded wait — say so, or the next
       // forensic reader sees only a bar that "should have" expired.
@@ -1362,10 +1566,10 @@ export function planRaise(input: RaiseInput): RaisePlan {
         detail:
           bounces >= 1
             ? `bounce backoff (${ordinalBounce(bounces)} bounce — ${waitS}s wait, ` +
-              `needs ${bare.cost.amps.toFixed(1)}A settled vs ${restoreCeiling.toFixed(1)}A; ` +
+              `needs ${barCost.amps.toFixed(1)}A settled vs ${restoreCeiling.toFixed(1)}A; ` +
               `meter ${committedAmps.toFixed(1)}A is this room's own shed trough, judged at ${bar.toFixed(1)}A)`
             : `meter ${committedAmps.toFixed(1)}A is the hole this room's own shed dug — ` +
-              `judged at ${bar.toFixed(1)}A, needs ${bare.cost.amps.toFixed(1)}A vs ` +
+              `judged at ${bar.toFixed(1)}A, needs ${barCost.amps.toFixed(1)}A vs ` +
               `${restoreCeiling.toFixed(1)}A`,
       });
       continue;
@@ -1470,7 +1674,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
         donorSavingsAmps: (donor) =>
           modelCutAmps(config, donor.deviceId, source, donor.currentLevel, null, donor.maxLevel),
         envelopeAfter: envelopeGuard
-          ? (donor) => envelopeWith({}, candidateEntry, donor.deviceId)
+          ? (donor) => envelopeWith({}, candidateEntryAt(plainCost.amps), donor.deviceId)
           : null,
         blocked: (deviceId) =>
           input.fundingCooldown?.(deviceId) === true || input.victimCooldown?.(deviceId) === true,
@@ -1586,7 +1790,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
         // envelopeFloorsOk is the most permissive envelope case (everyone at
         // floors); if even that is over the breaker model, physics is the
         // blocker, not the meter — label it so the journal is diagnosable.
-        blockedBy: !envelopeFloorsOk ? "physics envelope" : "no headroom",
+        blockedBy: !envelopeFloorsOk(cost.amps) ? "physics envelope" : "no headroom",
         detail: `floors ${(candidateCommitted - savingsAtFloors + cost.amps).toFixed(1)}A vs ${ceilingFor.toFixed(1)}A${isSwapReceiver ? "" : flickerNote}${rampNote}`,
       });
       continue;
@@ -1646,7 +1850,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
     // …or unless the grid is ROOMY (2026-09-27): plain fit, and the spare left on
     // both the meter and the model clears `max(GRID_ROOMY_SPARE_AMPS, cost)`.
     const roomy = fitsPlain
-      ? roomySpare(cost.amps, ceilingFor - (candidateCommitted + cost.amps), ceilingFor, candidateEntry)
+      ? roomySpare(cost.amps, ceilingFor - (candidateCommitted + cost.amps), ceilingFor, candidateEntryAt(cost.amps))
       : null;
     if (!restoreCalmOk && !funded && roomy == null) {
       reservedAmps = Math.max(reservedAmps, cost.amps);
@@ -1968,7 +2172,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
       // estimate: an ordinary raise targets `currentLevel + 1` and the envelope
       // loop below can only ever lower that, in which case the room is refused
       // outright, so nothing more expensive than this can be admitted here.
-      const step = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, ac.currentLevel + 1, ac.maxLevel, now);
+      const step = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, ac.currentLevel + 1, ac.maxLevel, now, ac.acMode);
       fundedRaise = fundedByCredit(step.amps, spendableCreditAmps);
       // GRID ROOMY LANE (2026-09-27): the same one-step target, tested on the
       // meter budget this phase already uses (`available`, to the resting
@@ -2046,7 +2250,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
         while (donors.length > 0 && raiseEnvelope(overridesOf(funding)) > envelopeCeiling) {
           funding.push(donors.shift()!);
         }
-        const swapJump = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, desired, ac.maxLevel, now);
+        const swapJump = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, desired, ac.maxLevel, now, ac.acMode);
         // A donor-funded await must also clear the conservative fund check —
         // a satisfied-only harvest is comfort-free and keeps its old
         // unconditional behavior.
@@ -2120,7 +2324,7 @@ export function planRaise(input: RaiseInput): RaisePlan {
         continue;
       }
     }
-    const jump = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, target, ac.maxLevel, now);
+    const jump = raiseJumpAmps(book, config, ac.deviceId, source, ac.currentLevel, target, ac.maxLevel, now, ac.acMode);
     // The SETTLING lane (2026-08-31): while a batch is still landing, the only
     // step that may ship is one the in-flight cut pays for AND the budget already
     // holds. No funding demotes and no entry policies here: a cut is already
