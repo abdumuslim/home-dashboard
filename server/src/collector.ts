@@ -401,6 +401,16 @@ export class Collector {
   private automationRulesFetchSeq = 0;
   private automationRulesInstalledSeq = 0;
   private automationState = new Map<number, AutomationState>();
+  /** Purifier metric rules only: the devices each rule itself switched ON during
+   * its current episode. The rule's turn-off at the end touches only these, so a
+   * purifier a person (or another automation) had on stays on (owner, 2026-11-30).
+   * In memory: after a restart mid-episode the rule's own ON is forgotten and the
+   * purifier is left on, the safe direction. Only a FRESH read of "off" followed by
+   * the rule's own accepted ON grants ownership: an unreadable power leaves it
+   * unowned. Any observed OFF and any other power command to the purifier takes it
+   * away (`dropPurifierOwnership`). No lock: nothing here waits on anything but the
+   * Xiaomi call itself (owner, 2026-11-30: simple version, AC rules never delayed). */
+  private purifierMetricOwned = new Map<number, Set<string>>();
   private devicePowerCache = new Map<string, { power: "on" | "off" | undefined; ts: number }>();
   private acManualOffLocks = new Set<string>();
   private acManualOffLockTimes = new Map<string, number>();
@@ -1744,6 +1754,9 @@ export class Collector {
     for (const id of this.automationState.keys()) {
       if (!activeIds.has(id)) this.automationState.delete(id);
     }
+    for (const id of this.purifierMetricOwned.keys()) {
+      if (!activeIds.has(id)) this.purifierMetricOwned.delete(id);
+    }
   }
 
   /**
@@ -1884,6 +1897,12 @@ export class Collector {
     this.maybeReauthXiaomiCloud();
 
     for (const rule of this.automationRules) {
+      // This loop walks the array it started with. A sweep the step timeout
+      // abandoned resumes after its await, possibly after a newer tick installed
+      // a fresh rule set: a purifier rule that is no longer in it (removed,
+      // disabled or edited) must send nothing and create no state (2026-11-30).
+      // The newer sweep evaluates the current rows. AC rules keep their old path.
+      if (rule.device_type !== "ac" && !this.automationRules.includes(rule)) continue;
       // Calibration deliberately powers ACs off/on — AC rules must not fight
       // it (or record manual-off locks for calibration-initiated offs).
       if (rule.device_type === "ac" && this.acCalibrator.isActive()) continue;
@@ -1936,7 +1955,7 @@ export class Collector {
         }
         if ((effectiveAction as AcAction).power === 1) this.noteServerAcOn(did, sentAt);
       } else {
-        await this.xiaomiCloud!.executeAction(did, effectiveAction as PurifierAction);
+        await this.sendPurifierAction(rule, effectiveAction as PurifierAction, did);
       }
     }
   }
@@ -1946,6 +1965,47 @@ export class Collector {
    * committed only once the send was accepted), not when the call returned. */
   private noteServerAcOn(deviceId: string, at: number = Date.now()): void {
     this.lastServerAcOnAt.set(deviceId, at);
+  }
+
+  /** Takes the purifier out of every metric rule's owned set (except `exceptRuleId`). */
+  private dropPurifierOwnership(deviceId: string, exceptRuleId?: number): void {
+    for (const [ruleId, owned] of this.purifierMetricOwned) {
+      if (ruleId !== exceptRuleId) owned.delete(deviceId);
+    }
+  }
+
+  /** A person's power command for a purifier (the dashboard's set_power, or the
+   * automation Test button). Every metric rule loses the purifier BEFORE the send
+   * (claim before send: also when the send then fails, since it may have landed, and
+   * in doubt the purifier stays on); after a successful send the commanded `power`
+   * replaces the 5 s power cache. No lock and no waiting: the send goes out at once,
+   * as before the feature. */
+  async runPurifierManualPower<T>(deviceId: string, power: "on" | "off" | undefined, send: () => Promise<T>): Promise<T> {
+    this.dropPurifierOwnership(deviceId);
+    this.devicePowerCache.delete(deviceId);
+    const result = await send();
+    if (power) this.devicePowerCache.set(deviceId, { power, ts: Date.now() });
+    return result;
+  }
+
+  private markPurifierOwned(ruleId: number, deviceId: string): void {
+    let owned = this.purifierMetricOwned.get(ruleId);
+    if (!owned) {
+      owned = new Set<string>();
+      this.purifierMetricOwned.set(ruleId, owned);
+    }
+    owned.add(deviceId);
+  }
+
+  /** Sends one purifier action for an automation (a schedule, or a metric rule).
+   * A power command takes the device out of every OTHER metric rule's owned set
+   * BEFORE the send (a schedule's or another rule's switch is not this rule's to
+   * undo, and a rejected send may still have landed); a successful one becomes the
+   * cached power. Ownership for `rule` itself is the caller's call. */
+  private async sendPurifierAction(rule: AutomationRule, action: PurifierAction, deviceId: string): Promise<void> {
+    if (action.power) this.dropPurifierOwnership(deviceId, rule.id);
+    await this.xiaomiCloud!.executeAction(deviceId, action);
+    if (action.power) this.devicePowerCache.set(deviceId, { power: action.power, ts: Date.now() });
   }
 
   private async checkMetricAutomation(rule: AutomationRule): Promise<void> {
@@ -1999,6 +2059,13 @@ export class Collector {
     // Check if sustained long enough
     const sustainedMs = (rule.sustained_minutes ?? 0) * 60_000;
     const sustainedEnough = sustainedMs === 0 || (state.conditionSince != null && (now - state.conditionSince >= sustainedMs));
+
+    if (rule.device_type !== "ac") {
+      await this.runPurifierMetricPass(rule, state, {
+        conditionMet, due: sustainedEnough && now - state.lastToggle >= cooldownMs, now, value, deviceIds, deviceNames, sustainedMs,
+      });
+      return;
+    }
 
     if (conditionMet && sustainedEnough && (now - state.lastToggle >= cooldownMs)) {
       if (state.status === "idle") {
@@ -2082,9 +2149,160 @@ export class Collector {
     }
   }
 
+  /** One pass of a purifier metric rule (the AC path above is unchanged). The rule
+   * turns OFF only the purifiers it switched ON itself (owner, 2026-11-30): see
+   * `purifierMetricOwned`. There is no lock and no per-rule guard, so nothing here
+   * waits on anything but the Xiaomi calls themselves; a pass the step timeout
+   * abandoned may still be out while a newer pass of the same rule runs. A pass
+   * writes state or ownership, and sends to the next device, only while it is still
+   * live (`isLive`): its rule's state object is the current one (no newer pass
+   * booked over it, the rule was not pruned) and the rule set was not re-installed
+   * since the pass began (the rule was not removed, edited or re-created). */
+  private async runPurifierMetricPass(
+    rule: AutomationRule,
+    state: AutomationState,
+    p: { conditionMet: boolean; due: boolean; now: number; value: number; deviceIds: string[]; deviceNames: string; sustainedMs: number },
+  ): Promise<void> {
+    const rules = this.automationRules;
+    let live = state;
+    const isLive = () => this.automationRules === rules && this.automationState.get(rule.id) === live;
+    const book = (next: AutomationState): boolean => {
+      if (!isLive()) return false;
+      this.automationState.set(rule.id, next);
+      live = next;
+      return true;
+    };
+    const triggered = (): AutomationState => ({ status: "triggered", lastToggle: p.now, conditionSince: state.conditionSince, conditionLostAt: null, canAutoTurnOn: true });
+
+    if (p.conditionMet && p.due) {
+      if (state.status === "idle") {
+        log.info(
+          `[collector] Automation "${rule.name}": ${rule.metric}=${p.value} ${rule.condition} ${rule.threshold}` +
+          (p.sustainedMs > 0 ? ` for ${rule.sustained_minutes}min` : "") +
+          `, turning ON [${p.deviceNames}]`,
+        );
+        try {
+          await this.turnOnPurifiersForMetricRule(rule, p.deviceIds, isLive, () => book(triggered()));
+        } catch (err) {
+          log.error(`[collector] Automation "${rule.name}" action_on failed:`, (err as Error).message);
+        }
+      } else {
+        for (const did of p.deviceIds) {
+          if (!isLive()) return;
+          try {
+            await this.recheckPurifierForMetricRule(rule, did, isLive, p.value, p.deviceNames);
+          } catch (err) {
+            log.error(`[collector] Automation "${rule.name}" re-check failed for ${did}:`, (err as Error).message);
+          }
+        }
+        book(triggered());
+      }
+    } else if (!p.conditionMet && state.status === "triggered") {
+      if (rule.turn_off_at_end) {
+        const offAction = (rule.action_off ?? { power: "off" as const }) as PurifierAction;
+        for (const did of p.deviceIds) {
+          if (!isLive()) return;
+          await this.turnOffOwnedPurifier(rule, offAction, did);
+        }
+        log.info(`Automation "${rule.name}" condition cleared → turning OFF the purifiers it switched on`);
+      }
+      if (book({ status: "idle", lastToggle: state.lastToggle, conditionSince: null, conditionLostAt: null, canAutoTurnOn: true })) {
+        this.purifierMetricOwned.delete(rule.id);
+      }
+    }
+  }
+
+  /** Triggered re-check of one purifier. An observed OFF (cached or fresh) has
+   * already ended every rule's claim on it (`getDevicePowerCached`): whoever had it
+   * on, it is off now. The rule's re-ON makes it the rule's again only when a FRESH
+   * read said "off" (a cached off can predate a person's restart; an unreadable
+   * power re-sends the ON as before but proves nothing). */
+  private async recheckPurifierForMetricRule(rule: AutomationRule, did: string, isLive: () => boolean, value: number, deviceNames: string): Promise<void> {
+    const power = await this.getDevicePowerCached(did, "purifier");
+    if (power === "on") return;
+    const fresh = await this.getDevicePowerCached(did, "purifier", true);
+    if (!isLive()) return;
+    if (fresh === "on") return; // switched on meanwhile (button or app): not ours
+    log.info(
+      `[collector] Automation "${rule.name}": device ${did} is OFF while ${rule.metric}=${value} still ${rule.condition} ${rule.threshold}, re-turning ON [${deviceNames}]`,
+    );
+    await this.sendPurifierAction(rule, this.stripLeveledControls(rule, rule.action_on as PurifierAction, did), did);
+    if (fresh === "off" && isLive()) this.markPurifierOwned(rule.id, did);
+  }
+
+  /** The end of a purifier metric episode: switch the purifier off only if THIS rule
+   * switched it on and nothing has taken it out of the rule's hands since (a person's
+   * command, another automation's, an observed off). The rule gives up its claim
+   * before the send, so a newer pass of the rule never sends a second OFF while this
+   * one is out. Whatever else is on stays on. */
+  private async turnOffOwnedPurifier(rule: AutomationRule, offAction: PurifierAction, did: string): Promise<void> {
+    const owned = this.purifierMetricOwned.get(rule.id);
+    if (!owned?.has(did)) {
+      log.info(`[collector] Automation "${rule.name}": device ${did} left on (not switched on by this rule, or taken out of its hands since)`);
+      return;
+    }
+    owned.delete(did);
+    try {
+      await this.sendPurifierAction(rule, this.stripLeveledControls(rule, offAction, did), did);
+    } catch (err) {
+      log.error(`Automation "${rule.name}" turn-off failed for ${did}:`, (err as Error).message);
+    }
+  }
+
+  /** First trigger of a purifier metric rule: turn on only the purifiers that are
+   * off. A purifier already on is left to its owner, and one whose power could not
+   * be read gets the ON but is NOT owned (leave it on when in doubt); only a fresh
+   * read of "off" followed by the rule's own accepted ON makes it the rule's. The
+   * rule is booked triggered (`bookTriggered`) as soon as the first device was
+   * handled, so a clear in a later pass turns off what this pass turned on even if
+   * a later device's send is still pending; the re-check loop retries a device whose
+   * send failed, and the rule stays idle only when every send failed. A pass that is
+   * no longer live stops before the next send. */
+  private async turnOnPurifiersForMetricRule(
+    rule: AutomationRule,
+    deviceIds: string[],
+    isLive: () => boolean,
+    bookTriggered: () => boolean,
+  ): Promise<void> {
+    let handled = 0;
+    let failed = 0;
+    let lastError: unknown;
+    let booked = false;
+    for (const did of deviceIds) {
+      if (!isLive()) return;
+      try {
+        let power: "on" | "off" | undefined;
+        try {
+          power = await this.getDevicePowerCached(did, "purifier", true);
+        } catch (err) {
+          log.warn(`[collector] Automation "${rule.name}": power read failed for ${did}, sending ON without taking ownership:`, (err as Error).message);
+        }
+        if (!isLive()) return;
+        if (power === "on") {
+          log.info(`[collector] Automation "${rule.name}": device ${did} is already on, left to its owner`);
+        } else {
+          await this.sendPurifierAction(rule, this.stripLeveledControls(rule, rule.action_on as PurifierAction, did), did);
+          if (power === "off" && isLive()) this.markPurifierOwned(rule.id, did);
+        }
+      } catch (err) {
+        failed++;
+        lastError = err;
+        log.error(`[collector] Automation "${rule.name}" action_on failed for ${did}:`, (err as Error).message);
+        continue;
+      }
+      handled++;
+      if (!booked) booked = bookTriggered();
+    }
+    if (failed > 0 && handled === 0) throw lastError;
+  }
+
   private async getDevicePowerCached(deviceId: string, deviceType: "purifier" | "ac" = "purifier", forceRefresh = false): Promise<"on" | "off" | undefined> {
     const cached = this.devicePowerCache.get(deviceId);
-    if (!forceRefresh && cached && Date.now() - cached.ts < this.POWER_CACHE_TTL) return cached.power;
+    if (!forceRefresh && cached && Date.now() - cached.ts < this.POWER_CACHE_TTL) {
+      // A purifier seen off belongs to no metric rule any more (2026-11-30).
+      if (deviceType !== "ac" && cached.power === "off") this.dropPurifierOwnership(deviceId);
+      return cached.power;
+    }
     let power: "on" | "off" | undefined;
     if (deviceType === "ac") {
       const devs = await this.tclCloud!.fetchDevicesLive();
@@ -2099,6 +2317,8 @@ export class Collector {
       }
     } else {
       power = await this.xiaomiCloud!.getDevicePower(deviceId);
+      // Whoever had it on, it is off now: every metric rule loses it (2026-11-30).
+      if (power === "off") this.dropPurifierOwnership(deviceId);
     }
     this.devicePowerCache.set(deviceId, { power, ts: Date.now() });
     return power;

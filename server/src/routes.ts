@@ -192,7 +192,15 @@ export interface DeviceControls {
 
 export type ApiRouter = Router & { ingestPower: PowerIngestFn; controls: DeviceControls };
 
-export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: () => XiaomiCloud | null, getTclCloud?: () => TclCloud | null, getLatestAir?: () => Record<string, unknown> | null, getForecast?: () => ForecastResponse | null, onPowerIngest?: (data: { ts: string; voltage: number; current_1: number; current_2: number; power_1: number; power_2: number }) => void, onAutomationRulesChanged?: () => void, acManualOffLocks?: AcManualOffLockHandlers, acLeveling?: AcLevelingHandlers, acCalibration?: AcCalibrationHandlers, getLoopAgeMs?: () => number, onXiaomiRelogin?: () => void): ApiRouter {
+/**
+ * A person's purifier power command (dashboard set_power, automation Test): the
+ * collector takes the purifier out of every metric rule's hands first, then runs
+ * `send` at once (no lock, no waiting), and caches `power` after a successful send
+ * (`Collector.runPurifierManualPower`, 2026-11-30).
+ */
+export type PurifierManualPowerFn = <T>(deviceId: string, power: "on" | "off" | undefined, send: () => Promise<T>) => Promise<T>;
+
+export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: () => XiaomiCloud | null, getTclCloud?: () => TclCloud | null, getLatestAir?: () => Record<string, unknown> | null, getForecast?: () => ForecastResponse | null, onPowerIngest?: (data: { ts: string; voltage: number; current_1: number; current_2: number; power_1: number; power_2: number }) => void, onAutomationRulesChanged?: () => void, acManualOffLocks?: AcManualOffLockHandlers, acLeveling?: AcLevelingHandlers, acCalibration?: AcCalibrationHandlers, getLoopAgeMs?: () => number, onXiaomiRelogin?: () => void, runPurifierManualPower?: PurifierManualPowerFn): ApiRouter {
   const router = Router();
   const pendingPresets = new Map<string, { loadingSlot: boolean }>();
 
@@ -997,7 +1005,16 @@ export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: ()
     }
     try {
       auditAcControl(req, id, `purifier:${command}`, params);
-      await cloud.sendControlCommand(id, command, params);
+      // A person's power command takes the purifier out of every metric rule's
+      // hands before the send: the rule must not switch off what they switched
+      // on (2026-11-30). The send itself goes out at once, as before.
+      const send = () => cloud.sendControlCommand(id, command, params);
+      if (command === "set_power" && runPurifierManualPower) {
+        const requested = params[0];
+        await runPurifierManualPower(id, requested === "on" || requested === "off" ? requested : undefined, send);
+      } else {
+        await send();
+      }
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1444,7 +1461,10 @@ export function createRouter(pool: pg.Pool, config?: Config, getXiaomiCloud?: ()
         const cloud = getXiaomiCloud?.();
         if (!cloud) { res.status(503).json({ error: "Xiaomi Cloud not available" }); return; }
         for (const did of ids) {
-          await cloud.sendCommand(did, "set_power", ["on"]);
+          // The Test button is a person's ON: same ownership drop before the send as
+          // the dashboard's set_power, so a metric rule never switches it off (2026-11-30).
+          const send = () => cloud.sendCommand(did, "set_power", ["on"]);
+          await (runPurifierManualPower ? runPurifierManualPower(did, "on", send) : send());
         }
       }
       res.json({ ok: true });

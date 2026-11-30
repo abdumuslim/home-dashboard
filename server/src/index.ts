@@ -94,6 +94,7 @@ async function main(): Promise<void> {
     },
     () => collector.getLoopAgeMs(),
     () => collector.requestXiaomiRelogin(),
+    (deviceId, power, send) => collector.runPurifierManualPower(deviceId, power, send),
   );
   app.use(createWatchGate(config, pool, collector, apiRouter.controls));
 
